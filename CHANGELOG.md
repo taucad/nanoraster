@@ -1,3 +1,17 @@
+## 0.11.0 (2026-12-11)
+
+### 🚀 Features
+
+- Light sources glow as they do in the Tau viewer. `bloom` draws three.js `BloomNode` glow from light sources alone, screen-blended over the finished image and its background (`true` for the viewer's strength 0.8 and radius 0.4, or overrides), and `emitters.threshold` (default 0.6) defines a light source by its peak emissive channel times strength. Ambient occlusion no longer darkens a light source's emitted light, so images of models with a light source change; other images keep their bytes. [BREAKING_CHANGES.md](https://github.com/taucad/nanoraster/blob/main/BREAKING_CHANGES.md) has the details. ([#147](https://github.com/taucad/nanoraster/pull/147))
+- `lighting.environment` becomes one analytic description that reproduces the Tau viewer's softbox studio: a graded `surround` plus up to 16 rounded, feathered `cards` sized in degrees, evaluated exactly as the viewer's `evaluateViewerStudioRadiance` and prefiltered at run time. `'room'` and `{ preset }` name an environment explicitly; an environment object without content is rejected. Positional light cards and their constants are removed, and `'studio'` remains the room in this release. Room and default image bytes are unchanged; [BREAKING_CHANGES.md](https://github.com/taucad/nanoraster/blob/main/BREAKING_CHANGES.md) has the migration. ([#144](https://github.com/taucad/nanoraster/pull/144))
+- `ground` draws the Tau viewer's floor under the visible surfaces: a soft area shadow baked per visible set, a contact seam, a floor light, ground occlusion on the model, and an optional pool of light from point and spot lights. `true` takes the viewer's dark scheme. Each part takes `true`, `false` or overrides (`RenderGround`, `RenderGroundShadow`, `RenderGroundContact`, `RenderGroundLight`, `RenderGroundOcclusion`, `RenderGroundPool`). Images without a ground keep their bytes. ([#150](https://github.com/taucad/nanoraster/pull/150))
+- `background` takes a linear gradient as well as a colour, as CSS `linear-gradient` draws it and the Tau viewer draws its backdrop: `{ kind: 'linear', angle?, stops }` with two to eight stops (`renderImageMaxGradientStops`), blended in sRGB with premultiplied alpha and dithered by half an 8-bit step. `RenderColor` names the colour form that `background` and `lineColor` already took. Images without a gradient keep their bytes. ([#149](https://github.com/taucad/nanoraster/pull/149))
+- Point and spot lights, as three.js's `PointLight` and `SpotLight` with decay 2: `lighting.lights` entries with `kind: 'point'` or `kind: 'spot'`, at most four (`renderImageMaxPositionalLights`), placed in `lighting.space`. `emitters.lights` derives them from light sources as the Tau viewer does: one per source material, a spot for a patch and a point light for a closed body, strongest first, after the rig's own (`true` for the viewer's gain 30, four lights and patch directionality 0.35, or overrides). Images without point, spot or derived lights keep their bytes. `RenderLight` becomes a union; [BREAKING_CHANGES.md](https://github.com/taucad/nanoraster/blob/main/BREAKING_CHANGES.md) has the details. ([#148](https://github.com/taucad/nanoraster/pull/148))
+
+### ❤️ Thank You
+
+- Richard Fontein @rifont
+
 ## 0.10.0 (2026-11-17)
 
 ### 🚀 Features
