@@ -1,13 +1,17 @@
-// Light-card environment prefilter: Three.js r184 PMREMGenerator's GGX VNDF
+// Analytic environment prefilter: Three.js r184 PMREMGenerator's GGX VNDF
 // convolution (MIT; see NOTICE), ported to WGSL. Appended to lighting.wgsl,
 // whose `cube_uv` reads the previous level through `studio_map`.
 
-// One rectangular emitter in the environment's own frame: centre and
-// radiance, then the half-extent vectors along the card's width and height.
+// One card of an analytic environment, resolved on the CPU exactly as the
+// Tau viewer's `resolveViewerEnvironmentCards` does: centre and radiance,
+// the turned right and up axes with the half extents `tan(size / 2)`, then
+// corner radius, feather (radians on the tangent plane) and the cosine of the
+// reach beyond which the card adds nothing.
 struct Card {
     center: vec4<f32>,
-    half_width: vec4<f32>,
-    half_height: vec4<f32>,
+    right: vec4<f32>,
+    up: vec4<f32>,
+    shape: vec4<f32>,
 }
 
 // One step of the PMREM chain, written into a 3x2 block of face tiles.
@@ -18,9 +22,10 @@ struct Level {
     mip: f32, // previous level in `cube_uv`'s numbering
     samples: u32,
     card_count: u32,
-    // Non-zero for the first step, which reads the cards themselves in place
-    // of Three's rasterized 512-pixel source cube.
+    // Non-zero for the first step, which evaluates the environment itself in
+    // place of the viewer's 512-pixel source cube.
     analytic: u32,
+    surround: vec4<f32>, // zenith, horizon, nadir
 }
 
 @group(0) @binding(0) var<uniform> level: Level;
@@ -45,27 +50,38 @@ fn face_direction(uv: vec2<f32>, face: f32) -> vec3<f32> {
     }
 }
 
-// The nearest card the ray from the centre meets, as the viewer's cube camera
-// sees it: black behind, depth-clipped to its near 0.01 and far 20 radii.
-fn card_radiance(direction: vec3<f32>) -> f32 {
-    var nearest = 3.4e38;
-    var radiance = 0.0;
-    let axial = max(max(abs(direction.x), abs(direction.y)), abs(direction.z));
+fn smoothstep01(t: f32) -> f32 {
+    return t * t * (3.0 - 2.0 * t);
+}
+
+// The Tau viewer's `evaluateViewerStudioRadiance`, term for term: the graded
+// surround plus every card whose rounded-rectangle outline, in the gnomonic
+// projection onto its tangent plane, contains the direction, faded over its
+// feather. Cards add over each other and the surround.
+fn analytic_radiance(direction: vec3<f32>) -> f32 {
+    let zenith = level.surround.x;
+    let horizon = level.surround.y;
+    let nadir = level.surround.z;
+    var radiance = select(
+        horizon + (nadir - horizon) * smoothstep01(-direction.y),
+        horizon + (zenith - horizon) * smoothstep01(direction.y),
+        direction.y >= 0.0,
+    );
     for (var i = 0u; i < level.card_count; i++) {
         let card = cards[i];
-        let normal = cross(card.half_width.xyz, card.half_height.xyz);
-        let facing = dot(direction, normal);
-        if (abs(facing) < 1e-12) { continue; }
-        let distance = dot(card.center.xyz, normal) / facing;
-        let depth = distance * axial;
-        if (depth < 0.01 || depth > 20.0 || distance >= nearest) { continue; }
-        let offset = direction * distance - card.center.xyz;
-        let across = dot(offset, card.half_width.xyz) / dot(card.half_width.xyz, card.half_width.xyz);
-        let along = dot(offset, card.half_height.xyz) / dot(card.half_height.xyz, card.half_height.xyz);
-        if (abs(across) <= 1.0 && abs(along) <= 1.0) {
-            nearest = distance;
-            radiance = card.center.w;
+        let facing = dot(direction, card.center.xyz);
+        if (facing < card.shape.z) { continue; }
+        let p = direction / facing - card.center.xyz;
+        let corner = card.shape.x;
+        let u = abs(dot(p, card.right.xyz)) - card.right.w + corner;
+        let v = abs(dot(p, card.up.xyz)) - card.up.w + corner;
+        let distance = length(max(vec2<f32>(u, v), vec2<f32>(0.0))) + min(max(u, v), 0.0) - corner;
+        let feather = card.shape.y;
+        var coverage = select(0.0, 1.0, distance <= 0.0);
+        if (feather > 0.0) {
+            coverage = 1.0 - smoothstep01(clamp((distance + feather) / feather, 0.0, 1.0));
         }
+        radiance += card.center.w * coverage;
     }
     return radiance;
 }
@@ -104,15 +120,17 @@ fn fs_cards(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     let n = normalize(face_direction(uv, face));
     if (level.analytic != 0u) {
         // The first step's GGX lobe (about 2e-4 rad) is far inside one texel
-        // of the viewer's 512-pixel capture, so Three's result is a bilinear
-        // read of that capture: the mean of the four 512-pixel texels this
-        // 256-pixel texel covers.
+        // of the viewer's 512-pixel cube, so Three's result is a bilinear read
+        // of that cube: the mean of the four 512-pixel texels this 256-pixel
+        // texel covers, each evaluated analytically.
         var sum = 0.0;
         for (var corner = 0u; corner < 4u; corner++) {
             let offset = vec2<f32>(f32(corner & 1u), f32(corner >> 1u)) * 0.5 - 0.25;
-            sum += card_radiance(normalize(face_direction((texel + offset - 1.0) / (level.size - 2.0), face)));
+            sum += analytic_radiance(normalize(face_direction((texel + offset - 1.0) / (level.size - 2.0), face)));
         }
-        return vec4<f32>(sum * 0.25, 0.0, 0.0, 1.0);
+        // The map is half float: a surround and overlapping cards that add
+        // past its largest finite value saturate there rather than overflow.
+        return vec4<f32>(min(sum * 0.25, 65504.0), 0.0, 0.0, 1.0);
     }
     if (level.roughness < 0.001) { return vec4<f32>(source_radiance(n), 0.0, 0.0, 1.0); }
     let up = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 0.0, 1.0), abs(n.z) < 0.999);

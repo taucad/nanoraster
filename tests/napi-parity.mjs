@@ -525,7 +525,7 @@ const studioSpelledOut = {
   lights: [],
   headlamp: { intensity: 1.5, rightOffset: 2, upOffset: 2 },
   ambient: (0.1 * 1.15) / Math.PI,
-  environment: { intensity: 1 },
+  environment: { preset: 'room', intensity: 1, space: 'view' },
   space: 'view',
   exposure: 1,
 };
@@ -549,6 +549,9 @@ const renderLitBatch = async (lighting) =>
 
 const studioSpellings = [
   { name: 'preset name', lighting: 'studio' },
+  // `'studio'` is the viewer's default environment, the room in this release.
+  { name: 'room by name', lighting: { environment: 'room' } },
+  { name: 'studio preset object', lighting: { environment: { preset: 'studio' } } },
   { name: 'spelled-out values', lighting: studioSpelledOut },
   // A lights array replaces the headlamp; the same light restores the bytes.
   { name: 'headlamp as a light', lighting: { lights: studioLights, ambient: (0.1 * 1.15) / Math.PI } },
@@ -577,6 +580,35 @@ if (customRig.equals(studioOmitted)) throw new Error('a custom rig must not matc
 if (environmentOnly.equals(studioOmitted)) throw new Error('an empty rig must not match the studio preset');
 if (brighter.equals(studioOmitted)) throw new Error('exposure 2 must not match exposure 1');
 
+// The Tau viewer's softbox studio as an analytic environment (tau#3616 final
+// values): it differs from the room and repeats byte for byte, in one call
+// and across calls.
+const softbox = {
+  environment: {
+    space: 'view',
+    surround: { zenith: 1.2, horizon: 0.45, nadir: 0.15 },
+    cards: [
+      { direction: [0.47, 0.574, 0.671], size: [20, 24], radiance: 30, roundness: 0.2, featherDegrees: 1.5 },
+      { direction: [-0.824, 0.309, 0.476], size: [4, 40], radiance: 24, roundness: 1, featherDegrees: 1 },
+      { direction: [0.925, 0.342, -0.163], size: [20, 30], radiance: 6, roundness: 0.2, featherDegrees: 2 },
+      { direction: [0, 0.966, 0.259], size: [40, 30], radiance: 2.5, roundness: 0.2, featherDegrees: 4 },
+      { direction: [-0.47, 0.342, -0.814], size: [3, 36], radiance: 10, roundness: 1, featherDegrees: 1 },
+      { direction: [0.47, 0.342, -0.814], size: [3, 36], radiance: 10, roundness: 1, featherDegrees: 1 },
+    ],
+  },
+};
+const softboxStudio = await renderLit({ lighting: softbox });
+if (softboxStudio.equals(studioOmitted)) throw new Error('the softbox studio must not match the room');
+if (!(await renderLit({ lighting: softbox })).equals(softboxStudio)) {
+  throw new Error('the softbox studio must repeat byte for byte');
+}
+const softboxBatch = await renderLitBatch({ lighting: softbox });
+if (
+  !(await renderLitBatch({ lighting: softbox })).every((image, index) => image.equals(softboxBatch[index]))
+) {
+  throw new Error('a softbox batch must repeat byte for byte');
+}
+
 // World space pins the rig to the model, so an orbiting view sees it move.
 const worldLight = { lights: [{ direction: [0.4, 0.8, 0.45], color: [3, 3, 3] }] };
 const worldBack = await renderLit({ camera: fitCamera(BACK), lighting: { ...worldLight, space: 'world' } });
@@ -600,6 +632,11 @@ for (const { name, lighting, prefix } of [
     name: 'unknown key',
     lighting: { lights: [{ direction: [0, 0, 1], colour: [1, 1, 1] }] },
     prefix: 'parse: options: unknown field `colour`',
+  },
+  {
+    name: 'content-free environment',
+    lighting: { environment: { intensity: 1 } },
+    prefix: 'parse: lighting.environment must state its content: preset, surround or cards',
   },
 ]) {
   let rejection = '';

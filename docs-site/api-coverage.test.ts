@@ -36,8 +36,10 @@ const tableNames = [
   'RenderAmbientOcclusion',
   'RenderLightingRig',
   'RenderHeadlamp',
-  'RenderEnvironment',
-  'RenderLightCard',
+  'RenderEnvironmentPreset',
+  'RenderAnalyticEnvironment',
+  'RenderEnvironmentSurround',
+  'RenderEnvironmentCard',
   'RenderLight',
   'CreateRendererOptions',
   'EncodeRgbaWebpOptions',
@@ -104,8 +106,10 @@ const expectedFields: Record<(typeof tableNames)[number], readonly string[]> = {
   ],
   RenderLightingRig: ['lights', 'headlamp', 'ambient', 'environment', 'space', 'exposure'],
   RenderHeadlamp: ['intensity', 'rightOffset', 'upOffset'],
-  RenderEnvironment: ['cards', 'intensity'],
-  RenderLightCard: ['position', 'size', 'intensity', 'rotation'],
+  RenderEnvironmentPreset: ['preset', 'intensity', 'space', 'surround', 'cards'],
+  RenderAnalyticEnvironment: ['surround', 'cards', 'intensity', 'space', 'preset'],
+  RenderEnvironmentSurround: ['zenith', 'horizon', 'nadir'],
+  RenderEnvironmentCard: ['direction', 'size', 'radiance', 'roundness', 'featherDegrees', 'rollDegrees'],
   RenderLight: ['direction', 'color'],
   CreateRendererOptions: ['powerPreference'],
   EncodeRgbaWebpOptions: ['width', 'height', 'quality', 'alpha'],
@@ -295,8 +299,11 @@ describe('static agent documentation', () => {
     // `toneMapping` adds 9,807 (883,014 locally), about 888,217 on CI;
     // the headlamp, light-card and environment tables and their four bounds add
     // 52,724 (935,738 locally), about 940,941 on CI;
-    // `falloffEndRatio` and `falloffRange` in place of `thicknessRatio` bring it to 944,221 on CI.
-    expect(statSync(apiHtml).size).toBeLessThan(946_000);
+    // `falloffEndRatio` and `falloffRange` in place of `thicknessRatio` bring it to 944,221 on CI;
+    // the analytic environment's preset, environment, surround and card tables in place of the
+    // light-card and environment tables, with five constants in place of two, bring it to 999,561 on CI;
+    // the `never` fields that keep a preset and an analytic environment exclusive bring it to 1,007,152 on CI.
+    expect(statSync(apiHtml).size).toBeLessThan(1_009_000);
 
     const optionsHtml = readFileSync(apiHtml, 'utf8');
     expect(optionsHtml).toContain('aria-label="RenderImageOptions properties"');

@@ -2,6 +2,23 @@
 
 ## 0.x
 
+- `lighting.environment` is one analytic description, the Tau viewer's softbox
+  studio contract. Positional light cards are removed, with
+  `RenderLightCard`, `renderImageMaxLightCards` and
+  `renderImageLightCardIntensityRange`. A card is now a direction and an
+  angular size in degrees with `radiance`, `roundness`, `featherDegrees` and
+  `rollDegrees`, and cards add over a `surround` and over each other instead
+  of the nearest one hiding the rest. Rewrite a card at `position` with square
+  side `s` as `direction: position, size: [a, a]` with
+  `a = 2 · atan(s / (2 · |position|))` in degrees, and rename `intensity` to
+  `radiance`. Use `renderImageMaxEnvironmentCards` and
+  `renderImageRadianceRange` in place of the removed constants.
+- An environment object must state its content: `preset`, `surround` or
+  `cards`. `{ intensity }` alone, which meant the room by omission, is
+  rejected; write `{ preset: 'room', intensity }`. `'room'` names the neutral
+  room. `'studio'` is the Tau viewer's default environment, still the room in
+  this release, and changes when the viewer's default changes; pass `'room'`
+  to keep the room's pixels. Room and default image bytes are unchanged.
 - AO follows the Tau viewer's profile H2. `ao.thicknessRatio` is removed:
   GTAO no longer drops horizon samples outside a depth slab, and instead fades
   them toward the tangent-plane horizon by their 3D distance (XeGTAO's smooth

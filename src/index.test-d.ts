@@ -25,18 +25,21 @@ expectTypeOf<keyof RenderModule>().toEqualTypeOf<
   | 'renderImageAnnotatedMinDimension'
   | 'renderImageBackgroundPattern'
   | 'renderImageDimensionRange'
+  | 'renderImageEnvironmentCardFeatherRange'
+  | 'renderImageEnvironmentCardRoundnessRange'
+  | 'renderImageEnvironmentCardSizeRange'
   | 'renderImageEnvironmentIntensityRange'
   | 'renderImageExposureRange'
   | 'renderImageLabelMaxLength'
   | 'renderImageLabelPattern'
   | 'renderImageLineWidthRange'
-  | 'renderImageLightCardIntensityRange'
   | 'renderImageLightColorRange'
   | 'renderImageMarginRange'
-  | 'renderImageMaxLightCards'
+  | 'renderImageMaxEnvironmentCards'
   | 'renderImageMaxLights'
   | 'renderImageMaxSections'
   | 'renderImageQualityRange'
+  | 'renderImageRadianceRange'
   | 'renderImageRigExtentRange'
   | 'renderImageVerticalFieldOfViewRange'
   | 'renderImageViewIdPattern'
@@ -401,6 +404,7 @@ const lit = {
   },
 } as const satisfies ImageOptions;
 expectTypeOf(lit.lighting).toExtend<renderModule.RenderLighting | undefined>();
+// The Tau viewer's softbox studio, written as Tau maps it: field for field.
 const viewerRig = {
   format: 'png',
   lighting: {
@@ -408,16 +412,35 @@ const viewerRig = {
     ambient: 0.036605636,
     environment: {
       intensity: 1,
+      space: 'view',
+      surround: { zenith: 1.2, horizon: 0.45, nadir: 0.15 },
       cards: [
-        { position: [1, 1, 1], size: [1.2, 1.2], intensity: 64 },
-        { position: [0, 3, 0], size: [3, 3], intensity: 0.25, rotation: [Math.PI / 2, 0, 0] },
+        {
+          direction: [0.47, 0.574, 0.671],
+          size: [20, 24],
+          radiance: 30,
+          roundness: 0.2,
+          featherDegrees: 1.5,
+        },
+        { direction: [0, 0.966, 0.259], size: [40, 30], radiance: 2.5, rollDegrees: 10 },
       ],
     },
   },
 } as const satisfies ImageOptions;
 expectTypeOf(viewerRig.lighting.headlamp).toExtend<renderModule.RenderHeadlamp>();
+expectTypeOf(viewerRig.lighting.environment).toExtend<renderModule.RenderAnalyticEnvironment>();
 expectTypeOf(viewerRig.lighting.environment).toExtend<renderModule.RenderEnvironment>();
-expectTypeOf(viewerRig.lighting.environment.cards[1]).toExtend<renderModule.RenderLightCard>();
+expectTypeOf(viewerRig.lighting.environment.surround).toExtend<renderModule.RenderEnvironmentSurround>();
+expectTypeOf(viewerRig.lighting.environment.cards[1]).toExtend<renderModule.RenderEnvironmentCard>();
+const roomAtIntensity = {
+  format: 'png',
+  lighting: { environment: { preset: 'room', intensity: 0.3 } },
+} as const satisfies ImageOptions;
+expectTypeOf(roomAtIntensity.lighting.environment).toExtend<renderModule.RenderEnvironmentPreset>();
+void ({ format: 'png', lighting: { environment: 'room' } } as const satisfies ImageOptions);
+expectTypeOf<renderModule.RenderEnvironment>().toEqualTypeOf<
+  renderModule.RenderEnvironmentPreset | renderModule.RenderAnalyticEnvironment
+>();
 expectTypeOf<renderModule.RenderLightingRig['lights']>().toEqualTypeOf<
   readonly renderModule.RenderLight[] | undefined
 >();
@@ -432,22 +455,88 @@ void ({
   format: 'png',
   lighting: {
     // @ts-expect-error a card size has two sides
-    environment: { cards: [{ position: [1, 1, 1], size: [1, 1, 1], intensity: 1 }] },
+    environment: { cards: [{ direction: [1, 1, 1], size: [1, 1, 1], radiance: 1 }] },
   },
 } as const satisfies ImageOptions);
+void ({
+  format: 'png',
+  lighting: {
+    // @ts-expect-error placed cards are gone: a card is a direction and an angular size
+    environment: { cards: [{ position: [1, 1, 1], size: [1, 1], intensity: 1 }] },
+  },
+} as const satisfies ImageOptions);
+void ({
+  format: 'png',
+  lighting: {
+    // @ts-expect-error only the view space is supported
+    environment: { preset: 'room', space: 'world' },
+  },
+} as const satisfies ImageOptions);
+void renderImages(glb, {
+  format: 'png',
+  lighting: {
+    // @ts-expect-error an environment object states its content: preset, surround or cards
+    environment: { intensity: 1 },
+  },
+  views: [{ id: 'front' }],
+});
+void renderImages(glb, {
+  format: 'png',
+  lighting: {
+    // @ts-expect-error a preset carries no cards
+    environment: { preset: 'room', cards: [] },
+  },
+  views: [{ id: 'front' }],
+});
+void renderImage(glb, {
+  format: 'png',
+  lighting: {
+    // @ts-expect-error an environment object states its content: preset, surround or cards
+    environment: { intensity: 1 },
+  },
+});
+void renderImage(glb, {
+  format: 'png',
+  lighting: {
+    // @ts-expect-error a preset carries no cards
+    environment: { preset: 'room', cards: [] },
+  },
+});
+const typedSurroundOnly: renderModule.RenderAnalyticEnvironment = {
+  surround: { zenith: 1, horizon: 0.5, nadir: 0.1 },
+};
+const typedCardsOnly: renderModule.RenderAnalyticEnvironment = {
+  cards: [{ direction: [0, 1, 0], size: [20, 20], radiance: 4 }],
+};
+const typedEnvironment: renderModule.RenderEnvironment = typedSurroundOnly;
+// A value typed with the exported types keeps its type in batch calls.
+for (const environment of [typedSurroundOnly, typedCardsOnly, typedEnvironment]) {
+  void renderImages(glb, { format: 'png', lighting: { environment }, views: [{ id: 'front' }] });
+  void renderImage(glb, { format: 'png', lighting: { environment } });
+}
 void renderImages(glb, {
   format: 'png',
   lighting: {
     environment: {
       cards: [
         {
-          position: [1, 1, 1],
+          direction: [1, 1, 1],
           size: [1, 1],
-          intensity: 1,
+          radiance: 1,
           // @ts-expect-error deep unknown card keys are rejected by generic calls
           form: 'circle',
         },
       ],
+    },
+  },
+  views: [{ id: 'front' }],
+});
+void renderImages(glb, {
+  format: 'png',
+  lighting: {
+    environment: {
+      // @ts-expect-error deep unknown surround keys are rejected by generic calls
+      surround: { zenith: 1, horizon: 0.5, nadir: 0.1, sky: 1 },
     },
   },
   views: [{ id: 'front' }],

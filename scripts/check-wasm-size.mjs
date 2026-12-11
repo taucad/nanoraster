@@ -276,7 +276,19 @@ const sizes = {
 // 2,411,949 / 1,090,522 / 890,797 -> 2,413,223 / 1,091,018 / 890,639
 // (+1,274 / +496 / -158). Admit exactly the raw and gzip deltas; Brotli shrank,
 // so its ceiling stays. Headroom and compressor allowances are unchanged.
-const ceilings = { raw: 2_414_038, gzip9: 1_085_761, brotli11: 887_453 };
+// Analytic environment in place of placed light cards (Rust 1.99.1, Node
+// 22.23.5, 2026-12-11): same-host main 411192f 2,412,439 / 1,091,025 /
+// 890,892 -> 2,421,979 / 1,094,057 / 892,832 (+9,540 / +3,032 / +1,940). The
+// bytes are the strict request types and validation for presets, the surround
+// and angular cards, the card frame resolution and the surround and
+// rounded-rectangle evaluator in the prefilter shader. Admit exactly the
+// measured deltas; headroom and compressor allowances are unchanged.
+// serde 1.0.230 and serde_json 1.0.157 for RUSTSEC-2026-0649, -0650 and -0659
+// and the yanked serde 1.0.229 (Rust 1.99.1, Node 22.23.5, 2026-12-11): the
+// same source measures 2,421,979 / 1,094,057 / 892,832 -> 2,426,381 /
+// 1,095,832 / 894,136 (+4,402 / +1,775 / +1,304). Admit exactly the measured
+// deltas; headroom and compressor allowances are unchanged.
+const ceilings = { raw: 2_427_980, gzip9: 1_090_568, brotli11: 890_697 };
 
 // `raw` is the artifact and is measured exactly on each build; the ceiling
 // covers the measured host variation without a percentage allowance.
