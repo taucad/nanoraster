@@ -87,29 +87,31 @@ pub(crate) fn derive<'a>(
     limit: usize,
 ) -> Vec<PositionalLight> {
     // Materials in first-seen order, as the viewer's `Map` keeps them.
-    let mut groups: Vec<(Option<usize>, Vec3, f32, Vec3, Vec3)> = Vec::new();
+    let mut groups: Vec<(Vec3, f32, Vec3, Vec3)> = Vec::new();
+    let mut slots = std::collections::HashMap::new();
     for patch in patches {
         let peak = patch.emission.max_element();
         if !(peak > 0.0 && peak >= threshold) {
             continue;
         }
-        let group = match groups.iter().position(|group| group.0 == patch.material) {
-            Some(index) => &mut groups[index],
-            None => {
-                groups.push((patch.material, patch.emission, 0.0, Vec3::ZERO, Vec3::ZERO));
-                groups.last_mut().expect("just pushed")
-            }
-        };
-        group.2 += patch.area;
-        group.3 += patch.weighted_centroid;
-        group.4 += patch.weighted_normal;
+        let slot = *slots.entry(patch.material).or_insert_with(|| {
+            groups.push((patch.emission, 0.0, Vec3::ZERO, Vec3::ZERO));
+            groups.len() - 1
+        });
+        let group = &mut groups[slot];
+        group.1 += patch.area;
+        group.2 += patch.weighted_centroid;
+        group.3 += patch.weighted_normal;
     }
     let mut lights: Vec<PositionalLight> = groups
         .into_iter()
-        .filter(|group| group.2 > 0.0)
-        .map(|(_, emission, area, centroid, normal)| {
+        .filter(|group| group.1 > 0.0)
+        .map(|(emission, area, centroid, normal)| {
             let peak = emission.max_element();
-            let patch = normal.length() / area >= params.patch_directionality;
+            // A zero mean normal has no direction to aim along, whatever the
+            // directionality: it stays a point light.
+            let directionality = normal.length() / area;
+            let patch = directionality > 0.0 && directionality >= params.patch_directionality;
             PositionalLight {
                 position: (centroid / area).to_array(),
                 color: (emission / peak).to_array(),
@@ -265,6 +267,13 @@ mod tests {
             patch_directionality: 1.5,
             ..EmitterLights::default()
         };
+        // At directionality 0 every source with a mean normal is a spot; the
+        // closed cube, with none, stays a point light.
+        let open = EmitterLights {
+            patch_directionality: 0.0,
+            ..EmitterLights::default()
+        };
+        assert_eq!(derive(&patches, 0.6, open, 4), vec![quad, cube]);
         let quad_point = derive(&patches, 0.6, closed, 4)[0];
         assert_eq!(quad_point.spot, None);
         assert_eq!(quad_point.intensity, 2.0 * 20.0 / 4.0 * 30.0);

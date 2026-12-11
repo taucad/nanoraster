@@ -814,6 +814,11 @@ type StrictLight<Light> = Light extends { readonly kind: 'point' }
     ? NoExtraKeys<Light, RenderSpotLight>
     : NoExtraKeys<Light, RenderDirectionalLight>;
 
+/** A generic parameter, so the mapping keeps the array's shape. */
+type StrictLights<Lights extends readonly unknown[]> = {
+  readonly [Index in keyof Lights]: StrictLight<Lights[Index]>;
+};
+
 type StrictEmitters<Emitters> = Emitters extends RenderEmitters
   ? NoExtraKeys<Emitters, RenderEmitters> & {
       readonly lights?: Emitters['lights'] extends RenderEmitterLights
@@ -825,7 +830,7 @@ type StrictEmitters<Emitters> = Emitters extends RenderEmitters
 type StrictLighting<Lighting> = Lighting extends RenderLightingRig
   ? NoExtraKeys<Lighting, RenderLightingRig> & {
       readonly lights?: Lighting['lights'] extends readonly RenderLight[]
-        ? { readonly [Index in keyof Lighting['lights']]: StrictLight<Lighting['lights'][Index]> }
+        ? StrictLights<Lighting['lights']>
         : Lighting['lights'];
       readonly headlamp?: NoExtraKeys<Lighting['headlamp'], RenderHeadlamp>;
       readonly environment?: StrictEnvironment<Lighting['environment']>;

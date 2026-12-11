@@ -446,14 +446,20 @@ fn resolve_emission(
     Ok((threshold, bloom, lights))
 }
 
-/// A light's direction: finite and non-zero, kept unnormalized.
+/// A light's direction: finite and non-zero, kept unnormalized unless its
+/// length overflows.
 fn light_direction(direction: [f32; 3], name: &str) -> Result<glam::Vec3, RenderError> {
     if direction.iter().any(|axis| !axis.is_finite()) {
         return Err(RenderError::Parse(format!(
             "{name}.direction must be finite"
         )));
     }
-    let direction = glam::Vec3::from(direction);
+    let mut direction = glam::Vec3::from(direction);
+    if !direction.length().is_finite() {
+        // Finite components whose length overflows: the same direction, scaled
+        // down so it still normalizes.
+        direction /= direction.abs().max_element();
+    }
     if direction.length() < MIN_DIRECTION_LENGTH {
         return Err(RenderError::Parse(format!(
             "{name}.direction must be non-zero"
@@ -1526,9 +1532,10 @@ fn resolve_lighting(
     let mut positional = Vec::with_capacity(requested.len() - directional);
     for (index, light) in requested.iter().enumerate() {
         let name = format!("lighting.lights[{index}]");
-        if let LightRequest::Directional(light) = light {
-            light_direction(light.direction, &name)?;
-        }
+        let direction = match light {
+            LightRequest::Directional(light) => light_direction(light.direction, &name)?,
+            _ => glam::Vec3::ZERO,
+        };
         let (color, intensity) = match light {
             LightRequest::Directional(light) => (light.color, None),
             LightRequest::Point(light) => (light.color, Some(light.intensity)),
@@ -1543,9 +1550,9 @@ fn resolve_lighting(
             )));
         }
         let position = match light {
-            LightRequest::Directional(light) => {
+            LightRequest::Directional(_) => {
                 lights.push(ResolvedLight {
-                    direction: to_space(glam::Vec3::from(light.direction)).to_array(),
+                    direction: to_space(direction).to_array(),
                     color,
                 });
                 continue;
@@ -2971,6 +2978,19 @@ mod tests {
         .lighting
         .positional[0];
         assert_vec3_near(view.position.into(), glam::Vec3::new(0.0, 0.0, -2.0));
+        // A direction whose length overflows f32 keeps its heading.
+        let huge = RenderRequest::from_json(
+            r#"{"lighting":{"lights":[{"direction":[1e20,1e20,0],"color":[1,1,1]},
+                {"kind":"spot","position":[0,0,0],"direction":[0,-1e30,0],"color":[1,1,1],"intensity":1}]}}"#,
+        )
+        .and_then(|request| request.resolve_options())
+        .expect("huge directions")
+        .lighting;
+        assert_eq!(huge.lights[0].direction, [1.0, 1.0, 0.0]);
+        assert_eq!(
+            huge.positional[0].spot.expect("spot").direction,
+            [0.0, -1.0, 0.0]
+        );
 
         let point = r#"{"kind":"point","position":[0,0,0],"color":[1,1,1],"intensity":1}"#;
         let five = format!(r#"{{"lighting":{{"lights":[{}]}}}}"#, [point; 5].join(","));

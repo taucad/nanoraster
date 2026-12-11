@@ -733,6 +733,17 @@ void renderImages(glb, {
   },
   views: [{ id: 'front' }],
 });
+void renderImages(glb, {
+  format: 'png',
+  lighting: {
+    lights: [
+      { direction: [0, 1, 0], color: [1, 1, 1] },
+      { kind: 'point', position: [0, 0, 1], color: [1, 1, 1], intensity: 1 },
+      { kind: 'spot', position: [0, 1, 0], direction: [0, -1, 0], color: [1, 1, 1], intensity: 1 },
+    ],
+  },
+  views: [{ id: 'front' }],
+});
 const toneMapped = { format: 'png', toneMapping: 'aces' } as const satisfies ImageOptions;
 expectTypeOf(toneMapped.toneMapping).toExtend<ImageOptions['toneMapping']>();
 expectTypeOf<ImagesOptions['toneMapping']>().toEqualTypeOf<
