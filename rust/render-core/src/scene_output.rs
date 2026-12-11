@@ -14,9 +14,10 @@ pub(crate) struct OutputFlags {
     pub(crate) glow: bool,
     /// The ground's floor composite and light pool.
     pub(crate) ground: bool,
-    /// An opaque backdrop: the background, floor and glow composite under the
+    /// An opaque backdrop: the background and glow composite under the
     /// surfaces in linear light before FXAA, as the Tau viewer's scene pass
-    /// draws them, and the output pass only encodes the finished frame.
+    /// draws them, the floor over the finished frame and its edges, as its
+    /// overlay draws it, and the output pass only encodes the frame.
     pub(crate) under: bool,
 }
 
@@ -41,12 +42,16 @@ impl OutputFlags {
 pub(crate) struct OutputPipelines {
     /// The output composite (`fs_output_scene`) into the encoded target.
     pub(crate) output: wgpu::RenderPipeline,
-    /// For an opaque backdrop: the backdrop and floor blended under the
+    /// For an opaque backdrop: the background blended under the
     /// display-transformed surfaces (`fs_backdrop`).
     pub(crate) backdrop: Option<wgpu::RenderPipeline>,
     /// For an opaque backdrop with glow: the glow screen-blended over them
     /// (`fs_backdrop_glow`).
     pub(crate) glow: Option<wgpu::RenderPipeline>,
+    /// For an opaque backdrop with a ground: the floor (`fs_floor`) and its
+    /// pool (`fs_pool`) over the filtered frame and its edges, depth-tested
+    /// against the surfaces, as the viewer's overlay draws its floor quads.
+    pub(crate) floor: Option<[wgpu::RenderPipeline; 2]>,
 }
 
 /// Floats in the `SceneOutput` uniform: the gradient line, eight stop colours
@@ -147,42 +152,47 @@ impl SceneOutput {
             ("OUTPUT_GROUND", f64::from(u8::from(flags.ground))),
             ("OUTPUT_UNDER", f64::from(u8::from(flags.under))),
         ];
-        let make = |label, entry_point, format, blend, depth: Option<wgpu::TextureFormat>| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(&self.pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: &self.module,
-                    entry_point: Some("vs_screen"),
-                    compilation_options: Default::default(),
-                    buffers: &[],
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &self.module,
-                    entry_point: Some(entry_point),
-                    compilation_options: wgpu::PipelineCompilationOptions {
-                        constants: &constants,
-                        ..Default::default()
+        let make =
+            |label,
+             entry_point,
+             format,
+             blend,
+             depth: Option<(wgpu::TextureFormat, wgpu::CompareFunction)>| {
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some(label),
+                    layout: Some(&self.pipeline_layout),
+                    vertex: wgpu::VertexState {
+                        module: &self.module,
+                        entry_point: Some("vs_screen"),
+                        compilation_options: Default::default(),
+                        buffers: &[],
                     },
-                    targets: &[Some(wgpu::ColorTargetState {
+                    fragment: Some(wgpu::FragmentState {
+                        module: &self.module,
+                        entry_point: Some(entry_point),
+                        compilation_options: wgpu::PipelineCompilationOptions {
+                            constants: &constants,
+                            ..Default::default()
+                        },
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format,
+                            blend,
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                    }),
+                    primitive: wgpu::PrimitiveState::default(),
+                    depth_stencil: depth.map(|(format, depth_compare)| wgpu::DepthStencilState {
                         format,
-                        blend,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: depth.map(|format| wgpu::DepthStencilState {
-                    format,
-                    depth_write_enabled: Some(false),
-                    depth_compare: Some(wgpu::CompareFunction::Always),
-                    stencil: Default::default(),
-                    bias: Default::default(),
-                }),
-                multisample: wgpu::MultisampleState::default(),
-                multiview_mask: None,
-                cache: None,
-            })
-        };
+                        depth_write_enabled: Some(false),
+                        depth_compare: Some(depth_compare),
+                        stencil: Default::default(),
+                        bias: Default::default(),
+                    }),
+                    multisample: wgpu::MultisampleState::default(),
+                    multiview_mask: None,
+                    cache: None,
+                })
+            };
         // Under: what the surfaces leave uncovered shows the backdrop,
         // `surface + backdrop·(1 − coverage)` in premultiplied linear light.
         let under = wgpu::BlendComponent {
@@ -204,6 +214,16 @@ impl SceneOutput {
             },
             alpha: keep_alpha,
         };
+        // Over: `layer + frame·(1 − alpha)` from a premultiplied layer, keeping
+        // the opaque frame's coverage; a layer with zero alpha adds.
+        let over = wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: keep_alpha,
+        };
         let pipelines = OutputPipelines {
             output: make(
                 "scene output composite",
@@ -221,7 +241,7 @@ impl SceneOutput {
                         color: under,
                         alpha: under,
                     }),
-                    Some(depth),
+                    Some((depth, wgpu::CompareFunction::Always)),
                 )
             }),
             glow: (flags.under && flags.glow).then(|| {
@@ -230,8 +250,14 @@ impl SceneOutput {
                     "fs_backdrop_glow",
                     hdr,
                     Some(screen),
-                    Some(depth),
+                    Some((depth, wgpu::CompareFunction::Always)),
                 )
+            }),
+            floor: (flags.under && flags.ground).then(|| {
+                // Three's default `LessEqual` against the biased surface depth.
+                let tested = Some((depth, wgpu::CompareFunction::LessEqual));
+                [("scene floor", "fs_floor"), ("scene floor pool", "fs_pool")]
+                    .map(|(label, entry_point)| make(label, entry_point, hdr, Some(over), tested))
             }),
         };
         self.pipelines.push((flags, pipelines));
