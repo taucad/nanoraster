@@ -1441,11 +1441,11 @@ fn create_pipeline_pair(
         true,
     );
     // Caps hide the surfaces behind them from the bloom too: they clear the
-    // light-source target where they draw, as opaque surfaces do.
+    // light-source target by their coverage, as they cover the colour.
     let cap_mask = emission.glow.then(|| {
         let clear = wgpu::BlendComponent {
             src_factor: wgpu::BlendFactor::Zero,
-            dst_factor: wgpu::BlendFactor::Zero,
+            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
             operation: wgpu::BlendOperation::Add,
         };
         let target = wgpu::ColorTargetState {

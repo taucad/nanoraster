@@ -290,12 +290,12 @@ const sizes = {
 // deltas; headroom and compressor allowances are unchanged.
 // Light-source emission target, AO lift and BloomNode glow (Rust 1.99.1,
 // Node 22.23.5, 2026-12-11): same-host main 5caf1e1 2,426,216 / 1,095,737 /
-// 894,276 -> 2,451,673 / 1,105,769 / 901,666 (+25,457 / +10,032 / +7,390).
+// 894,276 -> 2,451,678 / 1,105,778 / 902,439 (+25,462 / +10,041 / +8,163).
 // The bytes are the emitters and bloom request types and validation, the
 // emission and glow entry points and mesh-target variants, the section-cap
 // mask, the bloom shader module and its five-level pass chain. Admit exactly
 // the measured deltas; headroom and compressor allowances are unchanged.
-const ceilings = { raw: 2_453_437, gzip9: 1_100_600, brotli11: 898_087 };
+const ceilings = { raw: 2_453_442, gzip9: 1_100_609, brotli11: 898_860 };
 
 // `raw` is the artifact and is measured exactly on each build; the ceiling
 // covers the measured host variation without a percentage allowance.
