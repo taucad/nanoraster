@@ -8,7 +8,9 @@ import { defaultHeight, defaultWidth } from '#image-file.js';
  *
  * @public
  */
-export type RenderLight = {
+export type RenderDirectionalLight = {
+  /** The light's kind; may be omitted. */
+  readonly kind?: 'directional';
   /**
    * Direction from the surface toward the light — the vector dotted with the
    * surface normal. Any finite non-zero vector is accepted and normalized by
@@ -18,6 +20,47 @@ export type RenderLight = {
   /** Linear RGB radiance, unitless, each channel within `renderImageLightColorRange`. */
   readonly color: readonly [number, number, number];
 };
+
+/**
+ * A point light: three.js's `PointLight` with decay 2 and no cutoff, so it
+ * lights a surface `d` scene units away by `color × intensity / d²`, the
+ * squared distance held at 0.01 or more.
+ *
+ * @public
+ */
+export type RenderPointLight = {
+  /** The light's kind. */
+  readonly kind: 'point';
+  /** Position in `lighting.space`, in the caller world's units. */
+  readonly position: readonly [number, number, number];
+  /** Linear RGB colour, each channel within `renderImageLightColorRange`. */
+  readonly color: readonly [number, number, number];
+  /** Candela, within `renderImagePositionalLightIntensityRange`. */
+  readonly intensity: number;
+};
+
+/**
+ * A spot light: a point light within a cone, three.js's `SpotLight`.
+ *
+ * @public
+ */
+export type RenderSpotLight = Omit<RenderPointLight, 'kind'> & {
+  /** The light's kind. */
+  readonly kind: 'spot';
+  /** Direction the cone points, from the light; any finite non-zero vector. */
+  readonly direction: readonly [number, number, number];
+  /** Half angle of the cone in degrees, within `renderImageSpotAngleRange`. @default 60 */
+  readonly angle?: number;
+  /** Fraction of the cone, from its edge inward, over which light fades in, from 0 to 1. @default 0 */
+  readonly penumbra?: number;
+};
+
+/**
+ * One light of a rig.
+ *
+ * @public
+ */
+export type RenderLight = RenderDirectionalLight | RenderPointLight | RenderSpotLight;
 
 /**
  * Camera-relative key light, placed like the Tau viewer's headlamp: offset to
@@ -175,9 +218,10 @@ export type RenderEnvironment = RenderEnvironmentPreset | RenderAnalyticEnvironm
  */
 export type RenderLightingRig = {
   /**
-   * Directional lights beside the headlamp; with it, at most
-   * `renderImageMaxLights` in all. An empty array and no headlamp renders from
-   * the environment alone.
+   * Lights beside the headlamp: at most `renderImageMaxLights` directional
+   * lights, the headlamp included, and `renderImageMaxPositionalLights` point
+   * and spot lights. An empty array and no headlamp renders from the
+   * environment alone.
    *
    * @default []
    */
@@ -202,7 +246,7 @@ export type RenderLightingRig = {
    */
   readonly environment?: 'studio' | 'room' | 'none' | RenderEnvironment;
   /**
-   * Frame the directions are authored in. `'world'` fixes the lights to the
+   * Frame the directions and positions are authored in. `'world'` fixes the lights to the
    * request's caller world whatever camera is used, so views of one subject
    * stop being comparably lit.
    *
@@ -233,6 +277,27 @@ export type RenderLighting = 'studio' | RenderLightingRig;
 export type RenderEmitters = {
   /** Light-source threshold on the peak emissive channel times strength, from 0 to 65504. @default 0.6 */
   readonly threshold?: number;
+  /** Point and spot lights derived from light sources; `true` takes the defaults. @default off */
+  readonly lights?: boolean | RenderEmitterLights;
+};
+
+/**
+ * Lights derived from light sources, as the Tau viewer adds them: one per
+ * source material at the area-weighted centroid of its visible triangles,
+ * after the rig's own point and spot lights. A patch, whose mean normal is at
+ * least `patchDirectionality` of its area, is an 88.2° spot of
+ * `peak × area × gain` along that normal; a closed body is a point light of a
+ * quarter of that. Defaults are the viewer's.
+ *
+ * @public
+ */
+export type RenderEmitterLights = {
+  /** Multiplier on derived intensity, within `renderImageEmitterLightGainRange`. @default 30 */
+  readonly gain?: number;
+  /** Most derived lights, strongest first, from 0 to `renderImageMaxPositionalLights`. @default 4 */
+  readonly maxLights?: number;
+  /** Mean-normal fraction from which a source is a patch, from 0 to 1. @default 0.35 */
+  readonly patchDirectionality?: number;
 };
 
 /**
@@ -743,10 +808,24 @@ type StrictEnvironment<Environment> = Environment extends { readonly preset: unk
       }
     : Environment;
 
+type StrictLight<Light> = Light extends { readonly kind: 'point' }
+  ? NoExtraKeys<Light, RenderPointLight>
+  : Light extends { readonly kind: 'spot' }
+    ? NoExtraKeys<Light, RenderSpotLight>
+    : NoExtraKeys<Light, RenderDirectionalLight>;
+
+type StrictEmitters<Emitters> = Emitters extends RenderEmitters
+  ? NoExtraKeys<Emitters, RenderEmitters> & {
+      readonly lights?: Emitters['lights'] extends RenderEmitterLights
+        ? NoExtraKeys<Emitters['lights'], RenderEmitterLights>
+        : Emitters['lights'];
+    }
+  : Emitters;
+
 type StrictLighting<Lighting> = Lighting extends RenderLightingRig
   ? NoExtraKeys<Lighting, RenderLightingRig> & {
       readonly lights?: Lighting['lights'] extends readonly RenderLight[]
-        ? StrictItems<Lighting['lights'], RenderLight>
+        ? { readonly [Index in keyof Lighting['lights']]: StrictLight<Lighting['lights'][Index]> }
         : Lighting['lights'];
       readonly headlamp?: NoExtraKeys<Lighting['headlamp'], RenderHeadlamp>;
       readonly environment?: StrictEnvironment<Lighting['environment']>;
@@ -830,7 +909,7 @@ export type StrictRenderImagesOptions<Options extends RenderImagesOptions> = NoE
   readonly views: StrictViews<Options['views']>;
   readonly lighting?: StrictLighting<Options['lighting']>;
   readonly ao?: NoExtraKeys<Options['ao'], RenderAmbientOcclusion>;
-  readonly emitters?: NoExtraKeys<Options['emitters'], RenderEmitters>;
+  readonly emitters?: StrictEmitters<Options['emitters']>;
   readonly bloom?: Options['bloom'] extends RenderBloom
     ? NoExtraKeys<Options['bloom'], RenderBloom>
     : Options['bloom'];
@@ -929,7 +1008,9 @@ const environmentCardKeys = new Set([
   'rollDegrees',
 ]);
 
-const emittersKeys = new Set(['threshold']);
+const emittersKeys = new Set(['threshold', 'lights']);
+
+const emitterLightsKeys = new Set(['gain', 'maxLights', 'patchDirectionality']);
 
 const bloomKeys = new Set(['strength', 'radius']);
 
@@ -944,7 +1025,11 @@ const aoKeys = new Set([
   'resolutionScale',
 ]);
 
-const lightKeys = new Set(['direction', 'color']);
+const lightKeys = {
+  directional: new Set(['kind', 'direction', 'color']),
+  point: new Set(['kind', 'position', 'color', 'intensity']),
+  spot: new Set(['kind', 'position', 'direction', 'color', 'intensity', 'angle', 'penumbra']),
+} as const;
 
 const primitiveRefKeys = new Set(['nodeIndex', 'meshIndex', 'primitiveIndex']);
 
@@ -990,6 +1075,18 @@ export const renderImageMaxSections = 8;
 
 /** Most directional lights one rig may carry, the headlamp included. @public */
 export const renderImageMaxLights = 8;
+
+/** Most point and spot lights one view draws, the rig's and derived ones together. @public */
+export const renderImageMaxPositionalLights = 4;
+
+/** Inclusive bounds for a point or spot light's intensity, in candela. @public */
+export const renderImagePositionalLightIntensityRange = [0, 1e9] as const;
+
+/** Inclusive bounds for a spot light's half angle, in degrees. @public */
+export const renderImageSpotAngleRange = [1, 90] as const;
+
+/** Inclusive bounds for `emitters.lights.gain`. @public */
+export const renderImageEmitterLightGainRange = [0, 1000] as const;
 
 /** Most cards one analytic environment may carry. @public */
 export const renderImageMaxEnvironmentCards = 16;
@@ -1372,21 +1469,36 @@ const validateCamera = (camera: unknown, name: string): void => {
   }
 };
 
-const validateLight = (light: unknown, name: string): void => {
-  if (!isRecord(light)) {
-    throw new TypeError(`${name} must be an object`);
-  }
-  assertKnownKeys(light, lightKeys, name);
-  const direction = finiteTriple(light['direction'], `${name}.direction must contain three finite numbers`);
+const validateDirection = (value: unknown, name: string): void => {
+  const direction = finiteTriple(value, `${name}.direction must contain three finite numbers`);
   if (Math.hypot(...direction) < minimumLightDirectionLength) {
     throw new TypeError(`${name}.direction must not be zero length`);
   }
+};
+
+/** Validates one rig light and reports whether it is a point or spot light. */
+const validateLight = (light: unknown, name: string): boolean => {
+  if (!isRecord(light)) {
+    throw new TypeError(`${name} must be an object`);
+  }
+  const kind = light['kind'] ?? 'directional';
+  if (kind !== 'directional' && kind !== 'point' && kind !== 'spot') {
+    throw new TypeError(`${name}.kind must be directional, point or spot`);
+  }
+  assertKnownKeys(light, lightKeys[kind], name);
+  if (kind !== 'point') validateDirection(light['direction'], name);
   const [minimum, maximum] = renderImageLightColorRange;
   const colorMessage = `${name}.color must contain three channels between ${minimum} and ${maximum}`;
   const color = finiteTriple(light['color'], colorMessage);
   if (color.some((channel) => channel < minimum || channel > maximum)) {
     throw new TypeError(colorMessage);
   }
+  if (kind === 'directional') return false;
+  finiteTriple(light['position'], `${name}.position must contain three finite numbers`);
+  assertRange(light['intensity'], `${name}.intensity`, renderImagePositionalLightIntensityRange);
+  if (light['angle'] !== undefined) assertRange(light['angle'], `${name}.angle`, renderImageSpotAngleRange);
+  if (light['penumbra'] !== undefined) assertRange(light['penumbra'], `${name}.penumbra`, [0, 1]);
+  return true;
 };
 
 /** Validates a present headlamp and reports whether it is switched on. */
@@ -1529,13 +1641,18 @@ const validateLighting = (lighting: unknown): void => {
   const headlampOn = headlamp === undefined ? lights === undefined : validateHeadlamp(headlamp);
   const capacity = renderImageMaxLights - (headlampOn ? 1 : 0);
   if (lights !== undefined) {
-    if (lights.length > capacity) {
+    const positional = lights.filter((light, index) =>
+      validateLight(light, `lighting.lights[${index}]`),
+    ).length;
+    if (lights.length - positional > capacity) {
       throw new TypeError(
         `lighting.lights must contain at most ${capacity} lights${headlampOn ? ' beside the headlamp' : ''}`,
       );
     }
-    for (const [index, light] of lights.entries()) {
-      validateLight(light, `lighting.lights[${index}]`);
+    if (positional > renderImageMaxPositionalLights) {
+      throw new TypeError(
+        `lighting.lights must contain at most ${renderImageMaxPositionalLights} point and spot lights`,
+      );
     }
   }
   if (ambient !== undefined) {
@@ -1548,12 +1665,28 @@ const validateLighting = (lighting: unknown): void => {
   assertOptionalEnum(space, 'lighting.space', ['view', 'world']);
 };
 
+const validateEmitterLights = (lights: unknown): void => {
+  if (lights === undefined || typeof lights === 'boolean') return;
+  if (!isRecord(lights)) throw new TypeError('emitters.lights must be a boolean or an object');
+  assertKnownKeys(lights, emitterLightsKeys, 'emitters.lights');
+  if (lights['gain'] !== undefined)
+    assertRange(lights['gain'], 'emitters.lights.gain', renderImageEmitterLightGainRange);
+  if (lights['maxLights'] !== undefined) {
+    assertRange(lights['maxLights'], 'emitters.lights.maxLights', [0, renderImageMaxPositionalLights]);
+    if (!Number.isInteger(lights['maxLights']))
+      throw new TypeError('emitters.lights.maxLights must be a whole number');
+  }
+  if (lights['patchDirectionality'] !== undefined)
+    assertRange(lights['patchDirectionality'], 'emitters.lights.patchDirectionality', [0, 1]);
+};
+
 const validateEmission = (emitters: unknown, bloom: unknown): void => {
   if (emitters !== undefined) {
     if (!isRecord(emitters)) throw new TypeError('emitters must be an object');
     assertKnownKeys(emitters, emittersKeys, 'emitters');
     if (emitters['threshold'] !== undefined)
       assertRange(emitters['threshold'], 'emitters.threshold', renderImageEmitterThresholdRange);
+    validateEmitterLights(emitters['lights']);
   }
   if (bloom === undefined || typeof bloom === 'boolean') return;
   if (!isRecord(bloom)) throw new TypeError('bloom must be a boolean or an object');

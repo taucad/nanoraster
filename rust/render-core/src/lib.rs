@@ -13,6 +13,7 @@ mod bench;
 mod bloom;
 mod capture_overlay;
 mod driver;
+mod emitter_lights;
 mod encode;
 mod glb;
 mod lighting;
@@ -149,6 +150,61 @@ pub struct ResolvedLight {
     pub color: [f32; 3],
 }
 
+/// A point or spot light: three.js's `PointLight` or `SpotLight` with decay 2
+/// and no cutoff distance, so its irradiance is `color × intensity / d²` (the
+/// squared distance held at 0.01 or more, as three does), in scene units.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PositionalLight {
+    /// Position in the frame of [`ResolvedLighting::space`]; derived lights are
+    /// always glTF world space.
+    pub position: [f32; 3],
+    /// Linear colour; multiplied by `intensity`.
+    pub color: [f32; 3],
+    /// Luminous intensity, three's physical convention (candela).
+    pub intensity: f32,
+    /// The cone of a spot light; `None` for a point light.
+    pub spot: Option<SpotCone>,
+}
+
+/// A spot light's cone: three's `SpotLight` `angle` and `penumbra`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SpotCone {
+    /// Direction the cone points, from the light; normalized on use, never zero.
+    pub direction: [f32; 3],
+    /// Half angle of the cone, in degrees, up to 90.
+    pub angle_degrees: f32,
+    /// Fraction of the cone, from its edge inward, over which light fades in.
+    pub penumbra: f32,
+}
+
+/// Most point and spot lights one view draws: explicit lights first, then
+/// derived ones.
+pub const MAX_POSITIONAL_LIGHTS: usize = 4;
+
+/// Lights derived from light sources, as the Tau viewer adds them: one per
+/// source material, at the area-weighted centroid of its visible triangles.
+/// A patch (its mean normal at least `patch_directionality` of its area) is a
+/// spot of `peak × area × gain` aimed along that normal, with a 88.2° half angle
+/// and full penumbra; a closed body is a point light of `peak × area / 4 ×
+/// gain`. The colour is the emission over its peak channel. The strongest
+/// `max_lights` are kept. Defaults are the viewer's.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EmitterLights {
+    pub gain: f32,
+    pub max_lights: u32,
+    pub patch_directionality: f32,
+}
+
+impl Default for EmitterLights {
+    fn default() -> Self {
+        Self {
+            gain: 30.0,
+            max_lights: 4,
+            patch_directionality: 0.35,
+        }
+    }
+}
+
 /// A camera-relative directional key, placed like the Tau viewer's headlamp:
 /// the light sits `right_offset` scene radii to the camera's right and
 /// `up_offset` above it, aimed two radii ahead of the camera. Only its
@@ -229,6 +285,8 @@ pub enum EnvironmentSource {
 pub struct ResolvedLighting {
     /// Directional lights beside the headlamp; together at most [`MAX_LIGHTS`].
     pub lights: Vec<ResolvedLight>,
+    /// Point and spot lights; at most [`MAX_POSITIONAL_LIGHTS`].
+    pub positional: Vec<PositionalLight>,
     /// Camera-relative key light; `None` when switched off.
     pub headlamp: Option<Headlamp>,
     /// Flat multiplier on the diffuse colour.
@@ -391,6 +449,7 @@ impl ResolvedLighting {
     pub fn studio() -> Self {
         Self {
             lights: Vec::new(),
+            positional: Vec::new(),
             headlamp: Some(Headlamp::VIEWER),
             ambient: VIEWER_AMBIENT,
             environment: true,
@@ -478,6 +537,8 @@ pub struct RenderOptions {
     pub emitter_threshold: f32,
     /// Selective bloom of light sources; `None` draws none.
     pub bloom: Option<Bloom>,
+    /// Point and spot lights derived from light sources; `None` derives none.
+    pub emitter_lights: Option<EmitterLights>,
     /// Caller +X/+Y/+Z basis vectors expressed in glTF world coordinates.
     pub world_axes: [[f32; 3]; 3],
 }
@@ -503,6 +564,7 @@ impl Default for RenderOptions {
             tone_mapping: ToneMapping::Neutral,
             emitter_threshold: DEFAULT_EMITTER_THRESHOLD,
             bloom: None,
+            emitter_lights: None,
             world_axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
         }
     }
@@ -643,7 +705,11 @@ fn validate_options(options: &RenderOptions) -> Result<(), RenderError> {
         ));
     }
     options.ao.as_ref().map_or(Ok(()), options::validate_ao)?;
-    options::validate_emission(options.emitter_threshold, options.bloom.as_ref())?;
+    options::validate_emission(
+        options.emitter_threshold,
+        options.bloom.as_ref(),
+        options.emitter_lights.as_ref(),
+    )?;
     if let Some(primitives) = &options.visible_primitives {
         let mut seen = std::collections::HashSet::with_capacity(primitives.len());
         if let Some(duplicate) = primitives

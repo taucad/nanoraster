@@ -2,6 +2,11 @@
 
 ## 0.x
 
+- `RenderLight` is now the union of `RenderDirectionalLight`,
+  `RenderPointLight` and `RenderSpotLight`. Existing directional lights,
+  without `kind`, are still valid requests and render the same bytes, but code
+  that reads `light.direction` from a `RenderLight` must narrow it first, for
+  example by annotating directional lights as `RenderDirectionalLight`.
 - Light sources keep their emitted light under ambient occlusion, as in the
   Tau viewer. A material is a light source when the peak channel of its
   emissive colour times its emissive strength reaches `emitters.threshold`

@@ -27,6 +27,7 @@ expectTypeOf<keyof RenderModule>().toEqualTypeOf<
   | 'renderImageAnnotatedMinDimension'
   | 'renderImageBackgroundPattern'
   | 'renderImageDimensionRange'
+  | 'renderImageEmitterLightGainRange'
   | 'renderImageEmitterThresholdRange'
   | 'renderImageEnvironmentCardFeatherRange'
   | 'renderImageEnvironmentCardRoundnessRange'
@@ -40,10 +41,13 @@ expectTypeOf<keyof RenderModule>().toEqualTypeOf<
   | 'renderImageMarginRange'
   | 'renderImageMaxEnvironmentCards'
   | 'renderImageMaxLights'
+  | 'renderImageMaxPositionalLights'
   | 'renderImageMaxSections'
+  | 'renderImagePositionalLightIntensityRange'
   | 'renderImageQualityRange'
   | 'renderImageRadianceRange'
   | 'renderImageRigExtentRange'
+  | 'renderImageSpotAngleRange'
   | 'renderImageVerticalFieldOfViewRange'
   | 'renderImageViewIdPattern'
   | 'renderImageZoomRange'
@@ -662,6 +666,73 @@ void renderImages(glb, {
   views: [{ id: 'front' }],
 });
 void renderImages(glb, { format: 'png', bloom: false, views: [{ id: 'front' }] });
+const derivedLights = {
+  format: 'png',
+  emitters: { lights: { gain: 30, maxLights: 4, patchDirectionality: 0.35 } },
+} as const satisfies ImageOptions;
+expectTypeOf(derivedLights.emitters.lights).toExtend<renderModule.RenderEmitterLights>();
+expectTypeOf<renderModule.RenderEmitters['lights']>().toEqualTypeOf<
+  boolean | renderModule.RenderEmitterLights | undefined
+>();
+void ({ format: 'png', emitters: { lights: true } } as const satisfies ImageOptions);
+void renderImages(glb, {
+  format: 'png',
+  emitters: {
+    lights: {
+      gain: 30,
+      // @ts-expect-error deep unknown emitter-light keys are rejected by generic calls
+      limit: 2,
+    },
+  },
+  views: [{ id: 'front' }],
+});
+const positionalRig = {
+  format: 'png',
+  lighting: {
+    space: 'world',
+    lights: [
+      { direction: [0, 1, 0], color: [1, 1, 1] },
+      { kind: 'point', position: [0, 0, 2], color: [1, 0.8, 0.6], intensity: 40 },
+      {
+        kind: 'spot',
+        position: [0, 2, 0],
+        direction: [0, -1, 0],
+        color: [1, 1, 1],
+        intensity: 40,
+        angle: 30,
+        penumbra: 0.5,
+      },
+    ],
+  },
+} as const satisfies ImageOptions;
+expectTypeOf(positionalRig.lighting.lights[1]).toExtend<renderModule.RenderPointLight>();
+expectTypeOf(positionalRig.lighting.lights[2]).toExtend<renderModule.RenderSpotLight>();
+expectTypeOf<renderModule.RenderLight>().toEqualTypeOf<
+  renderModule.RenderDirectionalLight | renderModule.RenderPointLight | renderModule.RenderSpotLight
+>();
+void ({
+  format: 'png',
+  lighting: {
+    // @ts-expect-error a point light has a position, not a direction
+    lights: [{ kind: 'point', direction: [0, 1, 0], color: [1, 1, 1], intensity: 1 }],
+  },
+} as const satisfies ImageOptions);
+void renderImages(glb, {
+  format: 'png',
+  lighting: {
+    lights: [
+      {
+        kind: 'point',
+        position: [0, 0, 1],
+        color: [1, 1, 1],
+        intensity: 1,
+        // @ts-expect-error a point light has no cone
+        angle: 30,
+      },
+    ],
+  },
+  views: [{ id: 'front' }],
+});
 const toneMapped = { format: 'png', toneMapping: 'aces' } as const satisfies ImageOptions;
 expectTypeOf(toneMapped.toneMapping).toExtend<ImageOptions['toneMapping']>();
 expectTypeOf<ImagesOptions['toneMapping']>().toEqualTypeOf<

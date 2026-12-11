@@ -9,6 +9,14 @@ struct Light {
     color: vec3<f32>,
 }
 
+// A point or spot light in view space: position and the cone's outer cosine,
+// the cone's axis and inner cosine, then colour times intensity and 1 for a spot.
+struct PositionalLight {
+    position: vec4<f32>,
+    axis: vec4<f32>,
+    radiance: vec4<f32>,
+}
+
 struct Frame {
     view_projection: mat4x4<f32>,
     view: mat4x4<f32>,
@@ -27,10 +35,13 @@ struct Frame {
     orthographic: u32,
     background: vec4<f32>,
     // x = AO visibility exponent; y = tone mapping operator (u32 bits:
-    // 0 neutral, 1 ACES Filmic, 2 linear, 3 none).
+    // 0 neutral, 1 ACES Filmic, 2 linear, 3 none); z = light-source threshold;
+    // w = point and spot light count (u32 bits).
     display: vec4<f32>,
     // Linear line colour override; a negative alpha keeps authored colours.
     line_color: vec4<f32>,
+    // `display.w` of them are in use, as u32 bits.
+    positional: array<PositionalLight, 4>,
 }
 
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -213,9 +224,25 @@ fn fs_mesh(in: MeshOut, @builtin(front_facing) front_facing: bool) -> MeshTarget
     let specular_occlusion = saturate(pow(nv + ao, exp2(-16.0 * rough - 1.0)) - 1.0 + ao);
     specular_light *= specular_occlusion;
     sheen_light *= ao; coat_light *= ao;
-    for (var i = 0u; i < frame.light_count; i++) {
-        let l = frame.lights[i].direction;
-        let radiance = frame.lights[i].color;
+    // Directional lights, then point and spot lights: three's physical
+    // `intensity / max(d², 0.01)` with its smoothstep cone.
+    let positional_count = bitcast<u32>(frame.display.w);
+    for (var i = 0u; i < frame.light_count + positional_count; i++) {
+        var l: vec3<f32>;
+        var radiance: vec3<f32>;
+        if (i < frame.light_count) {
+            l = frame.lights[i].direction;
+            radiance = frame.lights[i].color;
+        } else {
+            let light = frame.positional[i - frame.light_count];
+            let to_light = light.position.xyz - in.view_position;
+            let distance_squared = dot(to_light, to_light);
+            l = to_light / max(sqrt(distance_squared), 0.000001);
+            let cone = saturate((dot(-l, light.axis.xyz) - light.position.w)
+                / max(light.axis.w - light.position.w, 0.000001));
+            let spot = select(1.0, cone * cone * (3.0 - 2.0 * cone), light.radiance.w > 0.0);
+            radiance = light.radiance.rgb * (spot / max(distance_squared, 0.01));
+        }
         let nl = max(dot(n, l), 0.0);
         let h = normalize(v + l);
         var f = material_fresnel(f0, f90, max(dot(v, h), 0.0), 0.0, 0.0);

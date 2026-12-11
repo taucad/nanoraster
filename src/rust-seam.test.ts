@@ -13,6 +13,10 @@ import type { RenderImageOptions } from '#options.js';
 import {
   directionFromOrbit,
   renderImageBloomRadiusRange,
+  renderImageEmitterLightGainRange,
+  renderImageMaxPositionalLights,
+  renderImagePositionalLightIntensityRange,
+  renderImageSpotAngleRange,
   renderImageBloomStrengthRange,
   renderImageEmitterThresholdRange,
   renderImageMaxSections,
@@ -74,6 +78,29 @@ describe('TypeScript mirrors of render-core rules', () => {
     expect(range('EMITTER_THRESHOLD_RANGE')).toEqual([...renderImageEmitterThresholdRange]);
     expect(range('BLOOM_STRENGTH_RANGE')).toEqual([...renderImageBloomStrengthRange]);
     expect(range('BLOOM_RADIUS_RANGE')).toEqual([...renderImageBloomRadiusRange]);
+    expect(range('EMITTER_LIGHT_GAIN_RANGE')).toEqual([...renderImageEmitterLightGainRange]);
+    expect(range('PATCH_DIRECTIONALITY_RANGE')).toEqual([0, 1]);
+    expect(range('POSITIONAL_INTENSITY_RANGE')).toEqual([...renderImagePositionalLightIntensityRange]);
+    expect(range('SPOT_ANGLE_RANGE')).toEqual([...renderImageSpotAngleRange]);
+    expect(range('SPOT_PENUMBRA_RANGE')).toEqual([0, 1]);
+    expect(
+      Number(capture(renderCoreLib, /pub const MAX_POSITIONAL_LIGHTS: usize = (\d+);/u, 'positional lights')),
+    ).toBe(renderImageMaxPositionalLights);
+    const emitterLights = capture(
+      renderCoreLib,
+      /impl Default for EmitterLights \{[^}]*Self \{([^}]*)\}/u,
+      'EmitterLights::default',
+    );
+    expect(emitterLights.replaceAll(/\s+/gu, ' ').trim()).toBe(
+      'gain: 30.0, max_lights: 4, patch_directionality: 0.35,',
+    );
+    expect(optionsSource).toContain('`renderImageEmitterLightGainRange`. @default 30 */');
+    expect(optionsSource).toContain('`renderImageMaxPositionalLights`. @default 4 */');
+    expect(optionsSource).toContain('from 0 to 1. @default 0.35 */');
+    expect(capture(renderCoreOptions, /const DEFAULT_SPOT_ANGLE: f32 = ([\d.]+);/u, 'spot angle')).toBe(
+      '60.0',
+    );
+    expect(optionsSource).toContain('`renderImageSpotAngleRange`. @default 60 */');
     const threshold = capture(
       renderCoreLib,
       /pub const DEFAULT_EMITTER_THRESHOLD: f32 = ([\d.]+);/u,
