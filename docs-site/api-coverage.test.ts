@@ -299,8 +299,10 @@ describe('static agent documentation', () => {
     // `toneMapping` adds 9,807 (883,014 locally), about 888,217 on CI;
     // the headlamp, light-card and environment tables and their four bounds add
     // 52,724 (935,738 locally), about 940,941 on CI;
-    // `falloffEndRatio` and `falloffRange` in place of `thicknessRatio` bring it to 944,221 on CI.
-    expect(statSync(apiHtml).size).toBeLessThan(946_000);
+    // `falloffEndRatio` and `falloffRange` in place of `thicknessRatio` bring it to 944,221 on CI;
+    // the analytic environment's preset, environment, surround and card tables in place of the
+    // light-card and environment tables, with five constants in place of two, bring it to 999,561 on CI.
+    expect(statSync(apiHtml).size).toBeLessThan(1_001_500);
 
     const optionsHtml = readFileSync(apiHtml, 'utf8');
     expect(optionsHtml).toContain('aria-label="RenderImageOptions properties"');
