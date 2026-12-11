@@ -783,6 +783,24 @@ describe('image request serialization', () => {
         'lighting.environment.cards[0].size must contain two numbers between 0.1 and 170 degrees',
       ],
       [
+        // eslint-disable-next-line no-sparse-arrays -- a hole must fail, not be skipped
+        { environment: { cards: [{ ...card, size: [20, ,] }] } },
+        'lighting.environment.cards[0].size must contain two numbers between 0.1 and 170 degrees',
+      ],
+      [
+        // eslint-disable-next-line no-sparse-arrays -- a hole must fail, not be skipped
+        { environment: { cards: [{ ...card, direction: [0, , 1] }] } },
+        'lighting.environment.cards[0].direction must contain three finite numbers',
+      ],
+      [
+        { environment: { cards: [{ ...card, direction: [0, 0, 1e-50] }] } },
+        'lighting.environment.cards[0].direction must not be zero length',
+      ],
+      [
+        { environment: { cards: [{ ...card, direction: [0, 0, 1e39] }] } },
+        'lighting.environment.cards[0].direction must contain three numbers within single precision',
+      ],
+      [
         { environment: { cards: [{ ...card, radiance: 4097 }] } },
         'lighting.environment.cards[0].radiance must be between 0 and 4096',
       ],
@@ -804,6 +822,18 @@ describe('image request serialization', () => {
       const options = { format: 'png', lighting } as unknown as RenderImageOptions;
       expect(() => toImageRequestJson(options)).toThrow(TypeError);
       expect(() => toImageRequestJson(options)).toThrow(message);
+    }
+    // Any nonzero direction representable in single precision is a direction.
+    for (const direction of [
+      [0, 0, 1e-7],
+      [0, 0, 1e-30],
+      [0, 0, 1e20],
+    ]) {
+      const options = {
+        format: 'png',
+        lighting: { environment: { cards: [{ ...card, direction }] } },
+      } as unknown as RenderImageOptions;
+      expect(() => toImageRequestJson(options)).not.toThrow();
     }
   });
 

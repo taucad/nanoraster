@@ -159,8 +159,15 @@ fn length(v: [f32; 3]) -> f32 {
 /// subject, who looks along +centre.
 pub(crate) fn resolve_card(card: &crate::EnvironmentCard) -> ResolvedCard {
     let to_radians = std::f32::consts::PI / 180.0;
-    let direction_length = length(card.direction);
-    let centre = card.direction.map(|axis| axis / direction_length);
+    // Scale by the largest component first so that a large or tiny finite
+    // direction neither overflows nor underflows its length.
+    let scale = card
+        .direction
+        .iter()
+        .fold(0f32, |largest, axis| largest.max(axis.abs()));
+    let scaled = card.direction.map(|axis| axis / scale);
+    let scaled_length = length(scaled);
+    let centre = scaled.map(|axis| axis / scaled_length);
     let projected_up = [
         -centre[1] * centre[0],
         1.0 - centre[1] * centre[1],
@@ -226,8 +233,8 @@ fn environment_words(
 
 /// Prefilter an analytic environment into the packed map `cube_uv` reads, as
 /// Three's `PMREMGenerator` filters the viewer's baked environment: each GGX
-/// step reads the previous level. Runs once per distinct environment; the
-/// caller keeps the result.
+/// step reads the previous level. The caller keeps the result for the last
+/// environment only, so a changed surround or cards runs this again.
 pub(crate) fn analytic_environment(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -484,6 +491,35 @@ mod tests {
     }
 
     #[test]
+    fn card_directions_normalize_at_any_finite_scale() {
+        for direction in [
+            [0.0, 0.0, 1e-7],
+            [0.0, 0.0, 1e-30],
+            [0.0, 0.0, 1e20],
+            [f32::MAX, f32::MAX, f32::MAX],
+        ] {
+            let card = EnvironmentCard {
+                direction,
+                size: [10.0, 10.0],
+                radiance: 1.0,
+                roundness: 0.0,
+                feather_degrees: 0.0,
+                roll_degrees: 0.0,
+            };
+            let unit = direction.map(|axis| axis / direction[2]);
+            let expected = unit.map(|axis| axis / length(unit));
+            let resolved = resolve_card(&card);
+            for (actual, expected) in resolved.centre.iter().zip(expected) {
+                assert!(
+                    (actual - expected).abs() <= 1e-6,
+                    "{direction:?}: {:?}",
+                    resolved.centre
+                );
+            }
+        }
+    }
+
+    #[test]
     fn cards_resolve_to_the_tau_viewers_frames() {
         let golden = golden();
         for block in golden["environments"].as_array().expect("environments") {
@@ -515,7 +551,12 @@ mod tests {
                 .map(|(actual, key)| (f64::from(actual), expected[key].as_f64().expect("number")));
                 let worst = vectors
                     .chain(scalars)
-                    .map(|(actual, expected)| (actual - expected).abs() / expected.abs().max(1.0))
+                    .map(|(actual, expected)| {
+                        let error = (actual - expected).abs() / expected.abs().max(1.0);
+                        // f64::max drops NaN, so a nonfinite frame fails here.
+                        assert!(error.is_finite(), "{}: nonfinite frame", block["name"]);
+                        error
+                    })
                     .fold(0.0, f64::max);
                 // Single precision, as the GPU evaluates.
                 assert!(worst <= 1e-6, "{}: {worst}", block["name"]);
@@ -655,6 +696,12 @@ fn cs_probe(@builtin(global_invocation_id) id: vec3<u32>) {
             let mut worst = (0.0f64, 0usize);
             for (index, (sample, value)) in samples.iter().zip(&actual).enumerate() {
                 let error = (f64::from(*value) - sample[3]).abs() / sample[3].abs().max(1.0);
+                // A NaN sample never exceeds the running worst, so it fails here.
+                assert!(
+                    error.is_finite(),
+                    "{}: nonfinite radiance {value} at sample {index}",
+                    block["name"]
+                );
                 if error > worst.0 {
                     worst = (error, index);
                 }

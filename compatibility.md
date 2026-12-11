@@ -190,7 +190,9 @@ source; material shading does not replace them with image edge detection.
   Filmic, linear and no-op operators. `lighting.environment: { surround, cards }`
   is an analytic environment, the Tau viewer's softbox studio contract: a
   graded surround plus up to 16 rounded, feathered cards sized in degrees,
-  view-locked and grey, prefiltered once per renderer and environment. Its
+  view-locked and grey. A renderer keeps one prefiltered analytic environment,
+  the last it rendered, and prefilters again when the surround or cards
+  change. Its
   radiance matches the viewer's `evaluateViewerStudioRadiance` within float
   tolerance on a golden fixture (`tests/fixtures/environment`). No HDR
   environment-file loader is included.

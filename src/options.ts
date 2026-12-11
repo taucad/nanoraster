@@ -49,8 +49,9 @@ export type RenderHeadlamp = {
 export type RenderEnvironmentCard = {
   /**
    * Direction of the card's centre in the environment's space (view space:
-   * `+x` right, `+y` up, `+z` toward the viewer). Any finite non-zero vector;
-   * the renderer normalizes it.
+   * `+x` right, `+y` up, `+z` toward the viewer). Any non-zero vector whose
+   * components are finite in single precision, however small or large; the
+   * renderer normalizes it.
    */
   readonly direction: readonly [x: number, y: number, z: number];
   /**
@@ -122,15 +123,21 @@ export type RenderEnvironmentPreset = {
   readonly intensity?: number;
   /** Space the environment is fixed in. `'view'` turns it with the camera, as the viewer's does. @default 'view' */
   readonly space?: 'view';
+  /** A preset states its content: it takes no surround. */
+  readonly surround?: never;
+  /** A preset states its content: it takes no cards. */
+  readonly cards?: never;
 };
 
 /**
  * An environment described as a radiance function of direction: a graded
  * surround plus additive cards, evaluated exactly as the Tau viewer's
  * `evaluateViewerStudioRadiance`. At least one of `surround` and `cards` is
- * required; an omitted surround is black. Each distinct environment is
- * prefiltered once per renderer and reused; `intensity` and `space` never
- * cause a second prefilter. Radiance is grey.
+ * required; an omitted surround is black. A renderer keeps the prefilter of
+ * the last analytic environment it rendered and reuses it while the surround
+ * and cards stay the same; a different environment replaces it, so
+ * alternating two environments prefilters on every switch. `intensity` and
+ * `space` never cause a prefilter. Radiance is grey.
  *
  * @public
  */
@@ -143,7 +150,9 @@ export type RenderAnalyticEnvironment = {
   readonly intensity?: number;
   /** Space the cards' directions are in. `'view'` turns the environment with the camera, as the viewer's does. @default 'view' */
   readonly space?: 'view';
-};
+  /** An analytic environment states its content: it takes no preset. */
+  readonly preset?: never;
+} & ({ readonly surround: RenderEnvironmentSurround } | { readonly cards: readonly RenderEnvironmentCard[] });
 
 /**
  * An environment object, which states its content: a preset, or an analytic
@@ -687,14 +696,12 @@ type StrictItems<Items extends readonly Shape[], Shape> = {
 type StrictEnvironment<Environment> = Environment extends { readonly preset: unknown }
   ? NoExtraKeys<Environment, RenderEnvironmentPreset>
   : Environment extends RenderAnalyticEnvironment
-    ? Environment extends { readonly surround: unknown } | { readonly cards: unknown }
-      ? NoExtraKeys<Environment, RenderAnalyticEnvironment> & {
-          readonly surround?: NoExtraKeys<Environment['surround'], RenderEnvironmentSurround>;
-          readonly cards?: Environment['cards'] extends readonly RenderEnvironmentCard[]
-            ? StrictItems<Environment['cards'], RenderEnvironmentCard>
-            : Environment['cards'];
-        }
-      : never
+    ? NoExtraKeys<Environment, RenderAnalyticEnvironment> & {
+        readonly surround?: NoExtraKeys<Environment['surround'], RenderEnvironmentSurround>;
+        readonly cards?: Environment['cards'] extends readonly RenderEnvironmentCard[]
+          ? StrictItems<Environment['cards'], RenderEnvironmentCard>
+          : Environment['cards'];
+      }
     : Environment;
 
 type StrictLighting<Lighting> = Lighting extends RenderLightingRig
@@ -1086,10 +1093,11 @@ const validateWorld = (world: unknown): void => {
   }
 };
 
+// Indexed reads, so a sparse array's hole fails rather than being skipped.
 const isFiniteTriple = (value: unknown): value is RenderVector3 =>
   isUnknownArray(value) &&
   value.length === 3 &&
-  value.every((entry) => typeof entry === 'number' && Number.isFinite(entry));
+  [value[0], value[1], value[2]].every((entry) => typeof entry === 'number' && Number.isFinite(entry));
 
 const finiteTriple = (value: unknown, message: string): RenderVector3 => {
   if (!isFiniteTriple(value)) {
@@ -1347,8 +1355,17 @@ const validateEnvironmentCard = (card: unknown, name: string): void => {
     throw new TypeError(`${name} must be an object`);
   }
   assertKnownKeys(card, environmentCardKeys, name);
-  const direction = finiteTriple(card['direction'], `${name}.direction must contain three finite numbers`);
-  if (Math.hypot(...direction) < minimumLightDirectionLength) {
+  // The renderer reads directions in single precision and normalizes them
+  // scale-safely, so, as the Tau viewer's resolver, only a zero vector is
+  // rejected; a component beyond single precision is not finite there.
+  const direction = finiteTriple(
+    card['direction'],
+    `${name}.direction must contain three finite numbers`,
+  ).map((axis) => Math.fround(axis));
+  if (direction.some((axis) => !Number.isFinite(axis))) {
+    throw new TypeError(`${name}.direction must contain three numbers within single precision`);
+  }
+  if (direction.every((axis) => axis === 0)) {
     throw new TypeError(`${name}.direction must not be zero length`);
   }
   const size = card['size'];
@@ -1356,7 +1373,8 @@ const validateEnvironmentCard = (card: unknown, name: string): void => {
   if (
     !isUnknownArray(size) ||
     size.length !== 2 ||
-    size.some(
+    // Indexed reads, so a sparse array's hole fails rather than being skipped.
+    [size[0], size[1]].some(
       (side) => typeof side !== 'number' || !Number.isFinite(side) || side < minimum || side > maximum,
     )
   ) {

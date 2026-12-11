@@ -488,6 +488,32 @@ void renderImages(glb, {
   },
   views: [{ id: 'front' }],
 });
+void renderImage(glb, {
+  format: 'png',
+  lighting: {
+    // @ts-expect-error an environment object states its content: preset, surround or cards
+    environment: { intensity: 1 },
+  },
+});
+void renderImage(glb, {
+  format: 'png',
+  lighting: {
+    // @ts-expect-error a preset carries no cards
+    environment: { preset: 'room', cards: [] },
+  },
+});
+const typedSurroundOnly: renderModule.RenderAnalyticEnvironment = {
+  surround: { zenith: 1, horizon: 0.5, nadir: 0.1 },
+};
+const typedCardsOnly: renderModule.RenderAnalyticEnvironment = {
+  cards: [{ direction: [0, 1, 0], size: [20, 20], radiance: 4 }],
+};
+const typedEnvironment: renderModule.RenderEnvironment = typedSurroundOnly;
+// A value typed with the exported types keeps its type in batch calls.
+for (const environment of [typedSurroundOnly, typedCardsOnly, typedEnvironment]) {
+  void renderImages(glb, { format: 'png', lighting: { environment }, views: [{ id: 'front' }] });
+  void renderImage(glb, { format: 'png', lighting: { environment } });
+}
 void renderImages(glb, {
   format: 'png',
   lighting: {

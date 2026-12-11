@@ -519,7 +519,9 @@ the Tau viewer's default environment, which is the room in this release.
 A radiance function of direction: a graded surround plus cards that add over
 it and over each other. It evaluates the Tau viewer's
 `evaluateViewerStudioRadiance`, so the viewer's softbox studio maps field for
-field. Each distinct environment is prefiltered once per renderer.
+field. A renderer keeps the prefilter of the last analytic environment it
+rendered and reuses it while the surround and cards stay the same; switching to
+another environment prefilters again, and switching back prefilters once more.
 
 <auto-type-table
   path="./props.ts"

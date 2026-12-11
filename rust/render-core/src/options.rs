@@ -112,8 +112,11 @@ pub struct EnvironmentCardRequest {
     direction: [f32; 3],
     size: [f32; 2],
     radiance: f32,
+    #[serde(default, deserialize_with = "present_number")]
     roundness: Option<f32>,
+    #[serde(default, deserialize_with = "present_number")]
     feather_degrees: Option<f32>,
+    #[serde(default, deserialize_with = "present_number")]
     roll_degrees: Option<f32>,
 }
 
@@ -209,21 +212,21 @@ pub struct SectionsRequest {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AoRequest {
-    #[serde(default, deserialize_with = "present_ao_number")]
+    #[serde(default, deserialize_with = "present_number")]
     radius_pixels: Option<f32>,
-    #[serde(default, deserialize_with = "present_ao_number")]
+    #[serde(default, deserialize_with = "present_number")]
     intensity: Option<f32>,
-    #[serde(default, deserialize_with = "present_ao_number")]
+    #[serde(default, deserialize_with = "present_number")]
     distance_falloff: Option<f32>,
-    #[serde(default, deserialize_with = "present_ao_number")]
+    #[serde(default, deserialize_with = "present_number")]
     falloff_end_ratio: Option<f32>,
-    #[serde(default, deserialize_with = "present_ao_number")]
+    #[serde(default, deserialize_with = "present_number")]
     falloff_range: Option<f32>,
-    #[serde(default, deserialize_with = "present_ao_number")]
+    #[serde(default, deserialize_with = "present_number")]
     denoise_depth_tolerance: Option<f32>,
-    #[serde(default, deserialize_with = "present_ao_number")]
+    #[serde(default, deserialize_with = "present_number")]
     samples: Option<f32>,
-    #[serde(default, deserialize_with = "present_ao_number")]
+    #[serde(default, deserialize_with = "present_number")]
     resolution_scale: Option<f32>,
 }
 
@@ -279,7 +282,7 @@ pub(crate) fn validate_ao(ao: &AmbientOcclusion) -> Result<(), RenderError> {
     Ok(())
 }
 
-fn present_ao_number<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<f32>, D::Error> {
+fn present_number<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<f32>, D::Error> {
     f32::deserialize(deserializer).map(Some)
 }
 
@@ -1456,10 +1459,9 @@ fn resolve_environment_cards(
                     "{name}.direction must be finite"
                 )));
             }
-            let length = card.direction[0]
-                .hypot(card.direction[1])
-                .hypot(card.direction[2]);
-            if length < MIN_DIRECTION_LENGTH {
+            // As the Tau viewer's resolver: only a zero vector is rejected;
+            // any other finite direction normalizes scale-safely.
+            if card.direction.iter().all(|axis| *axis == 0.0) {
                 return Err(RenderError::Parse(format!(
                     "{name}.direction must be non-zero"
                 )));
@@ -2835,6 +2837,25 @@ mod tests {
         for (json, expected) in cases {
             let message = lighting_of(json).unwrap_err().to_string();
             assert_eq!(message, expected, "{json}");
+        }
+        // An explicit null is not an omitted field: it must not take the default.
+        for field in ["roundness", "featherDegrees", "rollDegrees"] {
+            let json = format!(
+                r#"{{"lighting":{{"environment":{{"cards":[{{"direction":[0,0,1],"size":[1,1],"radiance":1,"{field}":null}}]}}}}}}"#
+            );
+            assert!(lighting_of(&json).is_err(), "{json}");
+        }
+        // Any nonzero finite direction is admitted, however small or large.
+        for direction in [
+            "[0,0,1e-7]",
+            "[0,0,1e-30]",
+            "[0,0,1e20]",
+            "[1e38,1e38,1e38]",
+        ] {
+            let json = format!(
+                r#"{{"lighting":{{"environment":{{"cards":[{{"direction":{direction},"size":[1,1],"radiance":1}}]}}}}}}"#
+            );
+            assert!(lighting_of(&json).is_ok(), "{json}");
         }
         // Non-finite values that arrive as JSON numbers rather than null.
         for value in [f32::NAN, f32::INFINITY] {
