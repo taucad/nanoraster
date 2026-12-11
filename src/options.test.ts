@@ -247,6 +247,55 @@ describe('image request serialization', () => {
     }
   });
 
+  it('should serialize the ground with normalized colours and reject malformed parts by name', () => {
+    const ground = {
+      color: '#1B2230',
+      shadow: { opacity: 0.5, gamma: 1 },
+      contact: { opacity: 0.55 },
+      light: { color: '#FFFFFF', opacity: 0.2 },
+      occlusion: false,
+      pool: { strength: 0.12 },
+      grounded: 0.01,
+      horizonFade: 6,
+    } as const;
+    const wire = {
+      ...ground,
+      color: [27 / 255, 34 / 255, 48 / 255, 1],
+      light: { color: [1, 1, 1, 1], opacity: 0.2 },
+    };
+    expect(parse(toImageRequestJson({ format: 'raw', ground }))).toEqual({ format: 'raw', ground: wire });
+    expect(parse(toImagesRequestJson({ format: 'raw', ground, views: [{ id: 'front' }] }))).toEqual({
+      format: 'raw',
+      ground: wire,
+      views: [{ id: 'front' }],
+    });
+    for (const value of [true, false, {}, { light: true, pool: true }] as const) {
+      expect(parse(toImageRequestJson({ format: 'raw', ground: value }))).toEqual({
+        format: 'raw',
+        ground: value,
+      });
+    }
+    for (const [value, message] of [
+      [null, 'ground must be a boolean or an object'],
+      [{ size: 1 }, 'ground contains unknown property "size"'],
+      [{ grounded: 2 }, 'ground.grounded must be between 0 and 1'],
+      [{ horizonFade: 0 }, 'ground.horizonFade must be between 0.1 and 90'],
+      [{ color: 'black' }, 'ground.color must be #RRGGBB'],
+      [{ shadow: 1 }, 'ground.shadow must be a boolean or an object'],
+      [{ shadow: { blur: 1 } }, 'ground.shadow contains unknown property "blur"'],
+      [{ shadow: { gamma: 0 } }, 'ground.shadow.gamma must be between 0.1 and 10'],
+      [{ contact: { opacity: 2 } }, 'ground.contact.opacity must be between 0 and 1'],
+      [{ light: { color: [1, 1, 1] } }, 'ground.light.color must contain four channels'],
+      [{ light: { falloff: 0 } }, 'ground.light.falloff must be between 0.01 and 100'],
+      [{ occlusion: { upward: -1 } }, 'ground.occlusion.upward must be between 0 and 1'],
+      [{ pool: { exposure: Number.NaN } }, 'ground.pool.exposure'],
+    ] as const) {
+      expect(() =>
+        toImageRequestJson({ format: 'raw', ground: value } as unknown as RenderImageOptions),
+      ).toThrow(message);
+    }
+  });
+
   it('should serialize point, spot and derived lights and reject malformed ones by name', () => {
     const lighting = {
       space: 'world',

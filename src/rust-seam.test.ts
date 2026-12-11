@@ -120,6 +120,44 @@ describe('TypeScript mirrors of render-core rules', () => {
     expect(optionsSource).toContain('the widest. @default 0.4 */');
   });
 
+  it('pins the ground defaults and bounds to render-core', () => {
+    const defaults = (name: string): string =>
+      capture(renderCoreLib, new RegExp(`impl Default for ${name} \\{[^}]*Self \\{([^}]*)\\}`, 'u'), name)
+        .replaceAll(/\s+/gu, ' ')
+        .trim();
+    expect(defaults('GroundShadow')).toBe('opacity: 0.9, gamma: 0.75,');
+    expect(defaults('GroundOcclusion')).toBe('strength: 0.3, falloff: 0.05, upward: 0.45,');
+    expect(defaults('GroundPool')).toBe('exposure: 0.25, strength: 0.35, extent: 1.2,');
+    expect(defaults('GroundLight')).toContain('opacity: 0.12, falloff: 1.8, min_falloff: 0.3, extent: 3.3,');
+    expect(defaults('GroundLight')).toContain('[230.0 / 255.0, 234.0 / 255.0, 245.0 / 255.0, 1.0]');
+    const ground = capture(
+      renderCoreOptions,
+      /(fn validate_ground[\s\S]*?for \(name, value, range\))/u,
+      'ground',
+    );
+    expect(ground).toContain('const UNIT: std::ops::RangeInclusive<f32> = 0.0..=1.0;');
+    expect(ground).toContain('("ground.grounded", ground.grounded, UNIT)');
+    for (const [name, [low, high]] of [
+      ['ground.floating', [0, 10]],
+      ['ground.horizonFade', [0.1, 90]],
+      ['ground.shadow.gamma', [0.1, 10]],
+      ['ground.light.falloff', [0.01, 100]],
+      ['ground.light.minFalloff', [0, 10]],
+      ['ground.light.extent', [0, 10]],
+      ['ground.occlusion.falloff', [0.001, 10]],
+      ['ground.pool.exposure', [0, 100]],
+      ['ground.pool.strength', [0, 4]],
+      ['ground.pool.extent', [0.01, 10]],
+    ] as const) {
+      expect(ground).toMatch(
+        new RegExp(
+          `"${name.replaceAll('.', '\\.')}", [^,]+, ${String(low)}(\\.0)?\\.\\.=${String(high)}(\\.0)?\\)`,
+          'u',
+        ),
+      );
+    }
+  });
+
   it('emits render-core world messages verbatim for the same inputs', () => {
     const messages = [...renderCoreOptions.matchAll(/"(world\.up and world\.forward must [^"]+)"/gu)].map(
       (match) => match[1],

@@ -308,7 +308,14 @@ const sizes = {
 // types and validation, the gradient uniform and the scene-output shader
 // module with its pipeline variants. Admit exactly the measured deltas;
 // headroom and compressor allowances are unchanged.
-const ceilings = { raw: 2_500_445, gzip9: 1_118_400, brotli11: 911_927 };
+// Ground (Rust 1.99.1, Node 22.23.5, 2026-12-11): same-host main 68454fc
+// 2,499,040 / 1,123,932 / 915,384 -> 2,579,710 / 1,152,377 / 937,152
+// (+80,670 / +28,445 / +21,768). The bytes are the ground request types and
+// validation, the caster merge and simplification, the bake's projection, seam
+// and blur pipelines with their shader module, and the floor composite in the
+// scene-output shader. Admit exactly the measured deltas; headroom and
+// compressor allowances are unchanged.
+const ceilings = { raw: 2_581_115, gzip9: 1_146_845, brotli11: 933_695 };
 
 // `raw` is the artifact and is measured exactly on each build; the ceiling
 // covers the measured host variation without a percentage allowance.

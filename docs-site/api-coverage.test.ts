@@ -37,6 +37,12 @@ const tableNames = [
   'RenderEmitters',
   'RenderEmitterLights',
   'RenderBloom',
+  'RenderGround',
+  'RenderGroundShadow',
+  'RenderGroundContact',
+  'RenderGroundLight',
+  'RenderGroundOcclusion',
+  'RenderGroundPool',
   'RenderGradient',
   'RenderGradientStop',
   'RenderLightingRig',
@@ -77,6 +83,7 @@ const expectedFields: Record<(typeof tableNames)[number], readonly string[]> = {
     'ao',
     'emitters',
     'bloom',
+    'ground',
     'toneMapping',
     'label',
     'camera',
@@ -100,6 +107,7 @@ const expectedFields: Record<(typeof tableNames)[number], readonly string[]> = {
     'ao',
     'emitters',
     'bloom',
+    'ground',
     'toneMapping',
     'timings',
     'views',
@@ -118,6 +126,22 @@ const expectedFields: Record<(typeof tableNames)[number], readonly string[]> = {
   RenderEmitters: ['threshold', 'lights'],
   RenderEmitterLights: ['gain', 'maxLights', 'patchDirectionality'],
   RenderBloom: ['strength', 'radius'],
+  RenderGround: [
+    'color',
+    'shadow',
+    'contact',
+    'light',
+    'occlusion',
+    'pool',
+    'grounded',
+    'floating',
+    'horizonFade',
+  ],
+  RenderGroundShadow: ['opacity', 'gamma'],
+  RenderGroundContact: ['opacity'],
+  RenderGroundLight: ['color', 'opacity', 'falloff', 'minFalloff', 'extent'],
+  RenderGroundOcclusion: ['strength', 'falloff', 'upward'],
+  RenderGroundPool: ['exposure', 'strength', 'extent'],
   RenderGradient: ['kind', 'angle', 'stops'],
   RenderGradientStop: ['offset', 'color'],
   RenderLightingRig: ['lights', 'headlamp', 'ambient', 'environment', 'space', 'exposure'],
@@ -176,6 +200,7 @@ const defaults = {
   ao: 'enabled',
   emitters: 'threshold 0.6',
   bloom: 'off',
+  ground: 'off',
   toneMapping: "'neutral'",
 } as const;
 
@@ -327,8 +352,10 @@ describe('static agent documentation', () => {
     // point and spot lights and `emitters.lights`, the directional, point, spot and emitter-light
     // tables in place of the light table, and four bounds bring it to 1,107,879 on CI;
     // `RenderColor`, the gradient and gradient-stop tables and one bound bring it to 1,129,381 to
-    // 1,135,847 on CI.
-    expect(statSync(apiHtml).size).toBeLessThan(1_140_000);
+    // 1,135,847 on CI;
+    // the `ground` option and its ground, shadow, contact, light, occlusion and pool tables bring it
+    // to 1,226,891 locally.
+    expect(statSync(apiHtml).size).toBeLessThan(1_240_000);
 
     const optionsHtml = readFileSync(apiHtml, 'utf8');
     expect(optionsHtml).toContain('aria-label="RenderImageOptions properties"');

@@ -3,8 +3,9 @@
 use crate::encode::ImageFormat;
 use crate::{
     AmbientOcclusion, AnalyticEnvironment, BackgroundGradient, Bloom, CameraProjection, ClipPlanes,
-    EmitterLights, EnvironmentCard, EnvironmentSource, EnvironmentSurround, Headlamp,
-    LightingSpace, MAX_ENVIRONMENT_CARDS, MAX_GRADIENT_STOPS, MAX_LIGHTS, MAX_POSITIONAL_LIGHTS,
+    EmitterLights, EnvironmentCard, EnvironmentSource, EnvironmentSurround, GroundContact,
+    GroundLight, GroundOcclusion, GroundOptions, GroundPool, GroundShadow, Headlamp, LightingSpace,
+    MAX_ENVIRONMENT_CARDS, MAX_GRADIENT_STOPS, MAX_LIGHTS, MAX_POSITIONAL_LIGHTS,
     MAX_SECTION_PLANES, PositionalLight, PrimitiveRef, RenderCamera, RenderError, RenderOptions,
     ResolvedLight, ResolvedLighting, SectionPlane, Sections, SpotCone, ToneMapping,
 };
@@ -462,6 +463,255 @@ fn resolve_background(
     }
 }
 
+/// `true` or `false`, or an object of overrides, which switches it on.
+#[derive(Debug)]
+pub enum Toggle<T> {
+    Switch(bool),
+    Object(T),
+}
+
+impl<'de, T: DeserializeOwned> Deserialize<'de> for Toggle<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        if let serde_json::Value::Bool(enabled) = value {
+            return Ok(Self::Switch(enabled));
+        }
+        T::deserialize(value)
+            .map(Self::Object)
+            .map_err(de::Error::custom)
+    }
+}
+
+/// `None` when off, `fallback` when switched on, and `fallback` with an
+/// object's overrides applied.
+fn toggled<T, R: Default>(
+    toggle: Option<&Toggle<T>>,
+    fallback: Option<R>,
+    apply: impl Fn(&T, R) -> R,
+) -> Option<R> {
+    match toggle {
+        None => fallback,
+        Some(Toggle::Switch(false)) => None,
+        Some(Toggle::Switch(true)) => Some(R::default()),
+        Some(Toggle::Object(object)) => Some(apply(object, R::default())),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GroundShadowRequest {
+    #[serde(default, deserialize_with = "present_number")]
+    opacity: Option<f32>,
+    #[serde(default, deserialize_with = "present_number")]
+    gamma: Option<f32>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GroundContactRequest {
+    #[serde(default, deserialize_with = "present_number")]
+    opacity: Option<f32>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GroundLightRequest {
+    #[serde(default, deserialize_with = "present")]
+    color: Option<[f32; 4]>,
+    #[serde(default, deserialize_with = "present_number")]
+    opacity: Option<f32>,
+    #[serde(default, deserialize_with = "present_number")]
+    falloff: Option<f32>,
+    #[serde(default, deserialize_with = "present_number")]
+    min_falloff: Option<f32>,
+    #[serde(default, deserialize_with = "present_number")]
+    extent: Option<f32>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GroundOcclusionRequest {
+    #[serde(default, deserialize_with = "present_number")]
+    strength: Option<f32>,
+    #[serde(default, deserialize_with = "present_number")]
+    falloff: Option<f32>,
+    #[serde(default, deserialize_with = "present_number")]
+    upward: Option<f32>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GroundPoolRequest {
+    #[serde(default, deserialize_with = "present_number")]
+    exposure: Option<f32>,
+    #[serde(default, deserialize_with = "present_number")]
+    strength: Option<f32>,
+    #[serde(default, deserialize_with = "present_number")]
+    extent: Option<f32>,
+}
+
+/// Wire shape for a `ground` object.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GroundObjectRequest {
+    #[serde(default, deserialize_with = "present")]
+    color: Option<[f32; 4]>,
+    #[serde(default, deserialize_with = "present")]
+    shadow: Option<Toggle<GroundShadowRequest>>,
+    #[serde(default, deserialize_with = "present")]
+    contact: Option<Toggle<GroundContactRequest>>,
+    #[serde(default, deserialize_with = "present")]
+    light: Option<Toggle<GroundLightRequest>>,
+    #[serde(default, deserialize_with = "present")]
+    occlusion: Option<Toggle<GroundOcclusionRequest>>,
+    #[serde(default, deserialize_with = "present")]
+    pool: Option<Toggle<GroundPoolRequest>>,
+    #[serde(default, deserialize_with = "present_number")]
+    grounded: Option<f32>,
+    #[serde(default, deserialize_with = "present_number")]
+    floating: Option<f32>,
+    #[serde(default, deserialize_with = "present_number")]
+    horizon_fade: Option<f32>,
+}
+
+/// `ground`: `true` for the viewer's floor, or an object of overrides.
+pub type GroundRequest = Toggle<GroundObjectRequest>;
+
+/// The one ground admission rule, shared by request resolution and
+/// `RenderOptions` validation.
+pub(crate) fn validate_ground(ground: &GroundOptions) -> Result<(), RenderError> {
+    const UNIT: std::ops::RangeInclusive<f32> = 0.0..=1.0;
+    let mut checks = vec![
+        ("ground.grounded", ground.grounded, UNIT),
+        ("ground.floating", ground.floating, 0.0..=10.0),
+        ("ground.horizonFade", ground.horizon_fade, 0.1..=90.0),
+    ];
+    if let Some(shadow) = ground.shadow {
+        checks.push(("ground.shadow.opacity", shadow.opacity, UNIT));
+        checks.push(("ground.shadow.gamma", shadow.gamma, 0.1..=10.0));
+    }
+    if let Some(contact) = ground.contact {
+        checks.push(("ground.contact.opacity", contact.opacity, UNIT));
+    }
+    if let Some(light) = ground.light {
+        checks.push(("ground.light.opacity", light.opacity, UNIT));
+        checks.push(("ground.light.falloff", light.falloff, 0.01..=100.0));
+        checks.push(("ground.light.minFalloff", light.min_falloff, 0.0..=10.0));
+        checks.push(("ground.light.extent", light.extent, 0.0..=10.0));
+    }
+    if let Some(occlusion) = ground.occlusion {
+        checks.push(("ground.occlusion.strength", occlusion.strength, UNIT));
+        checks.push(("ground.occlusion.falloff", occlusion.falloff, 0.001..=10.0));
+        checks.push(("ground.occlusion.upward", occlusion.upward, UNIT));
+    }
+    if let Some(pool) = ground.pool {
+        checks.push(("ground.pool.exposure", pool.exposure, 0.0..=100.0));
+        checks.push(("ground.pool.strength", pool.strength, 0.0..=4.0));
+        checks.push(("ground.pool.extent", pool.extent, 0.01..=10.0));
+    }
+    for (name, value, range) in checks {
+        if !value.is_finite() || !range.contains(&value) {
+            return Err(RenderError::Parse(format!("{name} outside {range:?}")));
+        }
+    }
+    let light = ground.light.map_or(ground.color, |light| light.color);
+    for (name, color) in [
+        ("ground.color", ground.color),
+        ("ground.light.color", light),
+    ] {
+        if !valid_color(color) {
+            return Err(RenderError::Parse(format!("{name} channels outside 0..=1")));
+        }
+    }
+    let [across, along, up] = ground.basis.map(glam::Vec3::from);
+    if ![across, along, up]
+        .iter()
+        .all(|axis| (axis.length() - 1.0).abs() < 1e-4)
+        || across.cross(along).distance(up) > 1e-4
+    {
+        return Err(RenderError::Parse(
+            "ground.basis must be a right-handed orthonormal basis".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// The viewer's floor basis for the caller's up axis (`groundBasis`: z up
+/// floors on x and y, y up on z and x, x up on y and z), in glTF world axes.
+/// A negative up axis reverses `along`, so the basis stays right-handed.
+fn ground_basis(world: &WorldTransform) -> [[f32; 3]; 3] {
+    let up = world.caller_up;
+    let index = up.abs().max_position();
+    let across = glam::Vec3::AXES[(index + 1) % 3];
+    let along = glam::Vec3::AXES[(index + 2) % 3] * up[index];
+    [across, along, up].map(|axis| world.direction(axis).to_array())
+}
+
+fn resolve_ground(
+    request: Option<&GroundRequest>,
+    world: &WorldTransform,
+) -> Result<Option<GroundOptions>, RenderError> {
+    let ground = toggled(
+        request,
+        None,
+        |object: &GroundObjectRequest, base: GroundOptions| GroundOptions {
+            color: object.color.unwrap_or(base.color),
+            shadow: toggled(
+                object.shadow.as_ref(),
+                base.shadow,
+                |shadow, base: GroundShadow| GroundShadow {
+                    opacity: shadow.opacity.unwrap_or(base.opacity),
+                    gamma: shadow.gamma.unwrap_or(base.gamma),
+                },
+            ),
+            contact: toggled(
+                object.contact.as_ref(),
+                base.contact,
+                |contact, base: GroundContact| GroundContact {
+                    opacity: contact.opacity.unwrap_or(base.opacity),
+                },
+            ),
+            light: toggled(
+                object.light.as_ref(),
+                base.light,
+                |light, base: GroundLight| GroundLight {
+                    color: light.color.unwrap_or(base.color),
+                    opacity: light.opacity.unwrap_or(base.opacity),
+                    falloff: light.falloff.unwrap_or(base.falloff),
+                    min_falloff: light.min_falloff.unwrap_or(base.min_falloff),
+                    extent: light.extent.unwrap_or(base.extent),
+                },
+            ),
+            occlusion: toggled(
+                object.occlusion.as_ref(),
+                base.occlusion,
+                |occlusion, base: GroundOcclusion| GroundOcclusion {
+                    strength: occlusion.strength.unwrap_or(base.strength),
+                    falloff: occlusion.falloff.unwrap_or(base.falloff),
+                    upward: occlusion.upward.unwrap_or(base.upward),
+                },
+            ),
+            pool: toggled(object.pool.as_ref(), base.pool, |pool, base: GroundPool| {
+                GroundPool {
+                    exposure: pool.exposure.unwrap_or(base.exposure),
+                    strength: pool.strength.unwrap_or(base.strength),
+                    extent: pool.extent.unwrap_or(base.extent),
+                }
+            }),
+            grounded: object.grounded.unwrap_or(base.grounded),
+            floating: object.floating.unwrap_or(base.floating),
+            horizon_fade: object.horizon_fade.unwrap_or(base.horizon_fade),
+            basis: base.basis,
+        },
+    )
+    .map(|ground| GroundOptions {
+        basis: ground_basis(world),
+        ..ground
+    });
+    ground.as_ref().map_or(Ok(()), validate_ground)?;
+    Ok(ground)
+}
+
 const EMITTER_THRESHOLD_RANGE: std::ops::RangeInclusive<f32> = 0.0..=65504.0;
 const BLOOM_STRENGTH_RANGE: std::ops::RangeInclusive<f32> = 0.0..=3.0;
 const BLOOM_RADIUS_RANGE: std::ops::RangeInclusive<f32> = 0.0..=1.0;
@@ -771,6 +1021,8 @@ pub struct RenderRequest {
     pub emitters: Option<EmittersRequest>,
     #[serde(default, deserialize_with = "present")]
     pub bloom: Option<BloomRequest>,
+    #[serde(default, deserialize_with = "present")]
+    pub ground: Option<GroundRequest>,
 }
 
 /// Wire shape for one identified camera in a batch: camera identity plus
@@ -815,6 +1067,8 @@ pub struct RenderImagesRequest {
     pub emitters: Option<EmittersRequest>,
     #[serde(default, deserialize_with = "present")]
     pub bloom: Option<BloomRequest>,
+    #[serde(default, deserialize_with = "present")]
+    pub ground: Option<GroundRequest>,
     pub timings: Option<bool>,
     pub views: Vec<RenderImageViewRequest>,
 }
@@ -883,6 +1137,7 @@ struct CommonRequest<'a> {
     tone_mapping: Option<&'a str>,
     emitters: Option<&'a EmittersRequest>,
     bloom: Option<&'a BloomRequest>,
+    ground: Option<&'a GroundRequest>,
 }
 
 impl RenderRequest {
@@ -927,6 +1182,7 @@ impl RenderRequest {
             tone_mapping: self.tone_mapping.as_deref(),
             emitters: self.emitters.as_ref(),
             bloom: self.bloom.as_ref(),
+            ground: self.ground.as_ref(),
         }
     }
 }
@@ -1042,6 +1298,7 @@ impl RenderImagesRequest {
             tone_mapping: self.tone_mapping.as_deref(),
             emitters: self.emitters.as_ref(),
             bloom: self.bloom.as_ref(),
+            ground: self.ground.as_ref(),
         }
     }
 }
@@ -1238,6 +1495,7 @@ fn resolve_common(
 
     let (emitter_threshold, bloom, emitter_lights) =
         resolve_emission(request.emitters, request.bloom)?;
+    let ground = resolve_ground(request.ground, &world)?;
     Ok((
         RenderOptions {
             width,
@@ -1260,6 +1518,7 @@ fn resolve_common(
             emitter_lights,
             bloom,
             world_axes: world.axes,
+            ground,
             ..defaults
         },
         world,
@@ -2135,6 +2394,194 @@ mod tests {
                 .to_string()
                 .contains("background.angle must be finite")
         );
+    }
+
+    #[test]
+    fn grounds_resolve_defaults_overrides_world_bases_and_reject_bad_values() {
+        let resolve = |json: &str| {
+            RenderRequest::from_json(&format!(r#"{{"format":"raw",{json}}}"#))
+                .and_then(|request| request.resolve())
+                .map(|(options, _)| options.ground)
+        };
+        assert_eq!(resolve(r#""lines":false"#).expect("absent"), None);
+        assert_eq!(resolve(r#""ground":false"#).expect("off"), None);
+        let dark = resolve(r#""ground":true"#).expect("on").expect("ground");
+        assert_eq!(dark, GroundOptions::default());
+        assert_eq!(resolve(r#""ground":{}"#).expect("empty"), Some(dark));
+        let light = resolve(
+            r#""ground":{"color":[0.1,0.1,0.2,1],"shadow":{"opacity":0.5,"gamma":1},"contact":{"opacity":0.55},"light":false,"occlusion":true,"pool":{"strength":0.12},"grounded":0.01,"floating":1,"horizonFade":6}"#,
+        )
+        .expect("light")
+        .expect("ground");
+        assert_eq!(
+            light,
+            GroundOptions {
+                color: [0.1, 0.1, 0.2, 1.0],
+                shadow: Some(GroundShadow {
+                    opacity: 0.5,
+                    gamma: 1.0
+                }),
+                contact: Some(GroundContact { opacity: 0.55 }),
+                light: None,
+                pool: Some(GroundPool {
+                    strength: 0.12,
+                    ..GroundPool::default()
+                }),
+                grounded: 0.01,
+                floating: 1.0,
+                horizon_fade: 6.0,
+                ..dark
+            }
+        );
+        let parts = resolve(
+            r#""ground":{"shadow":true,"contact":false,"light":{"color":[1,1,1,1],"opacity":0.2,"falloff":2,"minFalloff":0.1,"extent":3},"occlusion":{"strength":0.5,"falloff":0.1,"upward":1},"pool":{"exposure":1,"extent":2}}"#,
+        )
+        .expect("parts")
+        .expect("ground");
+        assert_eq!(parts.contact, None);
+        assert_eq!(
+            parts.light,
+            Some(GroundLight {
+                color: [1.0; 4],
+                opacity: 0.2,
+                falloff: 2.0,
+                min_falloff: 0.1,
+                extent: 3.0
+            })
+        );
+        assert_eq!(
+            parts.occlusion,
+            Some(GroundOcclusion {
+                strength: 0.5,
+                falloff: 0.1,
+                upward: 1.0
+            })
+        );
+        assert_eq!(
+            parts.pool,
+            Some(GroundPool {
+                exposure: 1.0,
+                strength: 0.35,
+                extent: 2.0
+            })
+        );
+        // The viewer's basis for the caller's up axis, in glTF axes.
+        for (world, basis) in [
+            (
+                r#""world":{"up":"+z","forward":"-y"}"#,
+                [[1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]],
+            ),
+            (
+                r#""world":{"up":"+x","forward":"+z"}"#,
+                [[0.0, 0.0, -1.0], [0.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            ),
+            (
+                r#""world":{"up":"-z","forward":"+y"}"#,
+                [[1.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            ),
+        ] {
+            let resolved = resolve(&format!(r#"{world},"ground":true"#))
+                .expect("world")
+                .expect("ground")
+                .basis;
+            assert_eq!(
+                resolved[2],
+                [0.0, 1.0, 0.0],
+                "{world}: up is the caller's up"
+            );
+            if basis[1] != [0.0; 3] {
+                assert_eq!(resolved, basis, "{world}");
+            }
+            let [across, along, up] = resolved.map(glam::Vec3::from);
+            assert!(
+                across.cross(along).distance(up) < 1e-6,
+                "{world}: right-handed"
+            );
+        }
+        for (json, message) in [
+            (r#""ground":null"#, "invalid type: null"),
+            (r#""ground":{"scheme":"dark"}"#, "unknown field `scheme`"),
+            (r#""ground":{"shadow":1}"#, "invalid type"),
+            (r#""ground":{"grounded":2}"#, "ground.grounded outside"),
+            (r#""ground":{"floating":-1}"#, "ground.floating outside"),
+            (
+                r#""ground":{"horizonFade":0}"#,
+                "ground.horizonFade outside",
+            ),
+            (
+                r#""ground":{"shadow":{"opacity":2}}"#,
+                "ground.shadow.opacity outside",
+            ),
+            (
+                r#""ground":{"shadow":{"gamma":0}}"#,
+                "ground.shadow.gamma outside",
+            ),
+            (
+                r#""ground":{"contact":{"opacity":2}}"#,
+                "ground.contact.opacity outside",
+            ),
+            (
+                r#""ground":{"light":{"opacity":2}}"#,
+                "ground.light.opacity outside",
+            ),
+            (
+                r#""ground":{"light":{"falloff":0}}"#,
+                "ground.light.falloff outside",
+            ),
+            (
+                r#""ground":{"light":{"minFalloff":11}}"#,
+                "ground.light.minFalloff outside",
+            ),
+            (
+                r#""ground":{"light":{"extent":11}}"#,
+                "ground.light.extent outside",
+            ),
+            (
+                r#""ground":{"occlusion":{"strength":2}}"#,
+                "ground.occlusion.strength outside",
+            ),
+            (
+                r#""ground":{"occlusion":{"falloff":0}}"#,
+                "ground.occlusion.falloff outside",
+            ),
+            (
+                r#""ground":{"occlusion":{"upward":2}}"#,
+                "ground.occlusion.upward outside",
+            ),
+            (
+                r#""ground":{"pool":{"exposure":101}}"#,
+                "ground.pool.exposure outside",
+            ),
+            (
+                r#""ground":{"pool":{"strength":5}}"#,
+                "ground.pool.strength outside",
+            ),
+            (
+                r#""ground":{"pool":{"extent":0}}"#,
+                "ground.pool.extent outside",
+            ),
+            (
+                r#""ground":{"color":[2,0,0,1]}"#,
+                "ground.color channels outside",
+            ),
+            (
+                r#""ground":{"light":{"color":[0,0,-1,1]}}"#,
+                "ground.light.color channels outside",
+            ),
+        ] {
+            let error = resolve(json).expect_err(json).to_string();
+            assert!(error.contains(message), "{json}: {error}");
+        }
+        let skewed = GroundOptions {
+            basis: [[1.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            ..GroundOptions::default()
+        };
+        assert!(validate_ground(&skewed).is_err());
+        let long = GroundOptions {
+            basis: [[2.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]],
+            ..GroundOptions::default()
+        };
+        assert!(validate_ground(&long).is_err());
     }
 
     #[test]

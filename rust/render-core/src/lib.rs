@@ -16,6 +16,8 @@ mod driver;
 mod emitter_lights;
 mod encode;
 mod glb;
+mod ground;
+mod ground_bake;
 mod lighting;
 mod material;
 mod options;
@@ -452,6 +454,146 @@ impl BackgroundGradient {
     }
 }
 
+/// The Tau viewer's grounded floor under the visible surfaces: a soft area
+/// shadow baked per visible set and reused by consecutive views that share it,
+/// a contact seam, a floor light, ground occlusion on the model, and an optional pool of light from point and spot
+/// lights. Defaults are the viewer's dark colour scheme.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GroundOptions {
+    /// The floor's `across`, `along` and `up` axes in glTF world coordinates,
+    /// right-handed. Requests resolve it from `world.up`.
+    pub basis: [[f32; 3]; 3],
+    /// A part whose lowest point is within this many diagonals of the world
+    /// origin's level stands on it.
+    pub grounded: f32,
+    /// A part lifted up to this many diagonals above the origin's level still
+    /// takes that level as its floor; higher, its own lowest point.
+    pub floating: f32,
+    /// Shadow and seam colour, sRGB straight-alpha; alpha scales both.
+    pub color: [f32; 4],
+    pub shadow: Option<GroundShadow>,
+    pub contact: Option<GroundContact>,
+    pub light: Option<GroundLight>,
+    pub occlusion: Option<GroundOcclusion>,
+    pub pool: Option<GroundPool>,
+    /// The floor fades out over this many degrees of camera elevation either
+    /// side of the floor plane.
+    pub horizon_fade: f32,
+}
+
+impl Default for GroundOptions {
+    fn default() -> Self {
+        Self {
+            basis: [[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            grounded: 0.002,
+            floating: 0.5,
+            color: [0.0, 0.0, 0.0, 1.0],
+            shadow: Some(GroundShadow::default()),
+            contact: Some(GroundContact::default()),
+            light: Some(GroundLight::default()),
+            occlusion: Some(GroundOcclusion::default()),
+            pool: None,
+            horizon_fade: 4.0,
+        }
+    }
+}
+
+/// The soft area shadow of an overhead area light.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GroundShadow {
+    pub opacity: f32,
+    /// Exponent on the shadow's coverage; below 1 darkens its penumbra.
+    pub gamma: f32,
+}
+
+impl Default for GroundShadow {
+    fn default() -> Self {
+        Self {
+            opacity: 0.9,
+            gamma: 0.75,
+        }
+    }
+}
+
+/// The contact seam where the part meets the floor.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GroundContact {
+    pub opacity: f32,
+}
+
+impl Default for GroundContact {
+    fn default() -> Self {
+        Self { opacity: 0.95 }
+    }
+}
+
+/// A glow on the floor around the footprint.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GroundLight {
+    /// sRGB straight-alpha; alpha scales the opacity.
+    pub color: [f32; 4],
+    pub opacity: f32,
+    /// Gaussian width in footprint half-diagonals.
+    pub falloff: f32,
+    /// The width's floor, in diagonals.
+    pub min_falloff: f32,
+    /// How many widths the floor reaches past the footprint.
+    pub extent: f32,
+}
+
+impl Default for GroundLight {
+    fn default() -> Self {
+        Self {
+            color: [230.0 / 255.0, 234.0 / 255.0, 245.0 / 255.0, 1.0],
+            opacity: 0.12,
+            falloff: 1.8,
+            min_falloff: 0.3,
+            extent: 3.3,
+        }
+    }
+}
+
+/// Darkening of the model's own surfaces near the floor.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GroundOcclusion {
+    /// Occlusion at the floor for a downward face.
+    pub strength: f32,
+    /// Falloff height in diagonals.
+    pub falloff: f32,
+    /// The share an upward face takes.
+    pub upward: f32,
+}
+
+impl Default for GroundOcclusion {
+    fn default() -> Self {
+        Self {
+            strength: 0.3,
+            falloff: 0.05,
+            upward: 0.45,
+        }
+    }
+}
+
+/// Light from point and spot lights pooled on the floor:
+/// `strength × (1 − exp(−exposure × irradiance))` per channel.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GroundPool {
+    pub exposure: f32,
+    pub strength: f32,
+    /// Half side of the pool's square in diagonals.
+    pub extent: f32,
+}
+
+impl Default for GroundPool {
+    fn default() -> Self {
+        Self {
+            exposure: 0.25,
+            strength: 0.35,
+            extent: 1.2,
+        }
+    }
+}
+
 /// Most stops a background gradient takes.
 pub const MAX_GRADIENT_STOPS: usize = 8;
 
@@ -568,6 +710,8 @@ pub struct RenderOptions {
     pub emitter_lights: Option<EmitterLights>,
     /// Caller +X/+Y/+Z basis vectors expressed in glTF world coordinates.
     pub world_axes: [[f32; 3]; 3],
+    /// The grounded floor; `None` draws none.
+    pub ground: Option<GroundOptions>,
 }
 
 impl Default for RenderOptions {
@@ -594,6 +738,7 @@ impl Default for RenderOptions {
             bloom: None,
             emitter_lights: None,
             world_axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            ground: None,
         }
     }
 }
@@ -737,6 +882,10 @@ fn validate_options(options: &RenderOptions) -> Result<(), RenderError> {
         .background_gradient
         .as_ref()
         .map_or(Ok(()), options::validate_gradient)?;
+    options
+        .ground
+        .as_ref()
+        .map_or(Ok(()), options::validate_ground)?;
     options::validate_emission(
         options.emitter_threshold,
         options.bloom.as_ref(),
@@ -989,7 +1138,12 @@ async fn run_plan(
 ) -> Result<(Vec<Vec<u8>>, Option<RenderBatchTimings>), RenderError> {
     let mut scene = render::Scene::new(parsed);
     let cap_started = clock(now);
-    let presentation = renderer.prepare_presentation(&scene.parsed, &plan[0].options)?;
+    let mut presentation = renderer.prepare_presentation(&scene.parsed, &plan[0].options)?;
+    // Every view's visible set brings its own ground.
+    if plan.len() > 1 {
+        presentation.ground =
+            ground::GroundPlan::new(&scene.parsed, plan.iter().map(|entry| &entry.options));
+    }
     let cap_build = clock(now) - cap_started;
     let upload_started = clock(now);
     let buffers = renderer.ensure_uploaded(&mut scene)?;
