@@ -283,7 +283,12 @@ const sizes = {
 // and angular cards, the card frame resolution and the surround and
 // rounded-rectangle evaluator in the prefilter shader. Admit exactly the
 // measured deltas; headroom and compressor allowances are unchanged.
-const ceilings = { raw: 2_423_578, gzip9: 1_088_793, brotli11: 889_393 };
+// serde 1.0.230 and serde_json 1.0.157 for RUSTSEC-2026-0649, -0650 and -0659
+// and the yanked serde 1.0.229 (Rust 1.99.1, Node 22.23.5, 2026-12-11): the
+// same source measures 2,421,979 / 1,094,057 / 892,832 -> 2,426,381 /
+// 1,095,832 / 894,136 (+4,402 / +1,775 / +1,304). Admit exactly the measured
+// deltas; headroom and compressor allowances are unchanged.
+const ceilings = { raw: 2_427_980, gzip9: 1_090_568, brotli11: 890_697 };
 
 // `raw` is the artifact and is measured exactly on each build; the ceiling
 // covers the measured host variation without a percentage allowance.
