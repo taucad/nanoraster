@@ -2,10 +2,11 @@
 
 use crate::encode::ImageFormat;
 use crate::{
-    AmbientOcclusion, AnalyticEnvironment, Bloom, CameraProjection, ClipPlanes, EnvironmentCard,
-    EnvironmentSource, EnvironmentSurround, Headlamp, LightingSpace, MAX_ENVIRONMENT_CARDS,
-    MAX_LIGHTS, MAX_SECTION_PLANES, PrimitiveRef, RenderCamera, RenderError, RenderOptions,
-    ResolvedLight, ResolvedLighting, SectionPlane, Sections, ToneMapping,
+    AmbientOcclusion, AnalyticEnvironment, Bloom, CameraProjection, ClipPlanes, EmitterLights,
+    EnvironmentCard, EnvironmentSource, EnvironmentSurround, Headlamp, LightingSpace,
+    MAX_ENVIRONMENT_CARDS, MAX_LIGHTS, MAX_POSITIONAL_LIGHTS, MAX_SECTION_PLANES, PositionalLight,
+    PrimitiveRef, RenderCamera, RenderError, RenderOptions, ResolvedLight, ResolvedLighting,
+    SectionPlane, Sections, SpotCone, ToneMapping,
 };
 use serde::{Deserialize, Deserializer, de, de::DeserializeOwned};
 use std::collections::HashSet;
@@ -87,12 +88,68 @@ pub enum CameraRequest {
     },
 }
 
-/// Wire shape for one directional light.
+/// Wire shape for one light: directional unless `kind` names a point or a
+/// spot light.
+#[derive(Debug)]
+pub enum LightRequest {
+    Directional(DirectionalLightRequest),
+    Point(PointLightRequest),
+    Spot(SpotLightRequest),
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct LightRequest {
+pub struct DirectionalLightRequest {
+    #[serde(default, rename = "kind")]
+    _kind: Option<de::IgnoredAny>,
     direction: [f32; 3],
     color: [f32; 3],
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PointLightRequest {
+    #[serde(rename = "kind")]
+    _kind: de::IgnoredAny,
+    position: [f32; 3],
+    color: [f32; 3],
+    intensity: f32,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SpotLightRequest {
+    #[serde(rename = "kind")]
+    _kind: de::IgnoredAny,
+    position: [f32; 3],
+    direction: [f32; 3],
+    color: [f32; 3],
+    intensity: f32,
+    #[serde(default, deserialize_with = "present_number")]
+    angle: Option<f32>,
+    #[serde(default, deserialize_with = "present_number")]
+    penumbra: Option<f32>,
+}
+
+impl<'de> Deserialize<'de> for LightRequest {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        // Branch on `kind`, so a field typo keeps serde's own message.
+        let value = serde_json::Value::deserialize(deserializer)?;
+        let parsed = match value.get("kind") {
+            None => DirectionalLightRequest::deserialize(value).map(Self::Directional),
+            Some(serde_json::Value::String(kind)) if kind == "directional" => {
+                DirectionalLightRequest::deserialize(value).map(Self::Directional)
+            }
+            Some(serde_json::Value::String(kind)) if kind == "point" => {
+                PointLightRequest::deserialize(value).map(Self::Point)
+            }
+            Some(serde_json::Value::String(kind)) if kind == "spot" => {
+                SpotLightRequest::deserialize(value).map(Self::Spot)
+            }
+            Some(_) => return Err(de::Error::custom("light kind not directional/point/spot")),
+        };
+        parsed.map_err(de::Error::custom)
+    }
 }
 
 /// Wire shape for the camera-relative headlamp; omitted fields keep the
@@ -236,6 +293,39 @@ pub struct AoRequest {
 pub struct EmittersRequest {
     #[serde(default, deserialize_with = "present_number")]
     threshold: Option<f32>,
+    #[serde(default, deserialize_with = "present")]
+    lights: Option<EmitterLightsRequest>,
+}
+
+/// Wire shape for `emitters.lights` overrides.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EmitterLightsObjectRequest {
+    #[serde(default, deserialize_with = "present_number")]
+    gain: Option<f32>,
+    #[serde(default, deserialize_with = "present_number")]
+    max_lights: Option<f32>,
+    #[serde(default, deserialize_with = "present_number")]
+    patch_directionality: Option<f32>,
+}
+
+/// `emitters.lights`: a boolean switch or an object, which switches it on.
+#[derive(Debug)]
+pub enum EmitterLightsRequest {
+    Switch(bool),
+    Object(EmitterLightsObjectRequest),
+}
+
+impl<'de> Deserialize<'de> for EmitterLightsRequest {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        if let serde_json::Value::Bool(enabled) = value {
+            return Ok(Self::Switch(enabled));
+        }
+        EmitterLightsObjectRequest::deserialize(value)
+            .map(Self::Object)
+            .map_err(de::Error::custom)
+    }
 }
 
 /// Wire shape for `bloom`: `true` or `false`, or an object of overrides.
@@ -270,14 +360,44 @@ impl<'de> Deserialize<'de> for BloomRequest {
 const EMITTER_THRESHOLD_RANGE: std::ops::RangeInclusive<f32> = 0.0..=65504.0;
 const BLOOM_STRENGTH_RANGE: std::ops::RangeInclusive<f32> = 0.0..=3.0;
 const BLOOM_RADIUS_RANGE: std::ops::RangeInclusive<f32> = 0.0..=1.0;
+/// Candela, three's physical convention; a billion lights any scene to white.
+const POSITIONAL_INTENSITY_RANGE: std::ops::RangeInclusive<f32> = 0.0..=1.0e9;
+/// A spot's half angle in degrees: three clamps the cone below a hemisphere.
+const SPOT_ANGLE_RANGE: std::ops::RangeInclusive<f32> = 1.0..=90.0;
+const SPOT_PENUMBRA_RANGE: std::ops::RangeInclusive<f32> = 0.0..=1.0;
+/// three's `SpotLight` default angle, π/3.
+const DEFAULT_SPOT_ANGLE: f32 = 60.0;
+const EMITTER_LIGHT_GAIN_RANGE: std::ops::RangeInclusive<f32> = 0.0..=1000.0;
+const PATCH_DIRECTIONALITY_RANGE: std::ops::RangeInclusive<f32> = 0.0..=1.0;
 
 /// The one light-source and bloom admission rule, shared by request
 /// resolution and `RenderOptions` validation.
-pub(crate) fn validate_emission(threshold: f32, bloom: Option<&Bloom>) -> Result<(), RenderError> {
+pub(crate) fn validate_emission(
+    threshold: f32,
+    bloom: Option<&Bloom>,
+    lights: Option<&EmitterLights>,
+) -> Result<(), RenderError> {
     let mut checks = vec![("emitters.threshold", threshold, EMITTER_THRESHOLD_RANGE)];
     if let Some(bloom) = bloom {
         checks.push(("bloom.strength", bloom.strength, BLOOM_STRENGTH_RANGE));
         checks.push(("bloom.radius", bloom.radius, BLOOM_RADIUS_RANGE));
+    }
+    if let Some(lights) = lights {
+        checks.push((
+            "emitters.lights.gain",
+            lights.gain,
+            EMITTER_LIGHT_GAIN_RANGE,
+        ));
+        checks.push((
+            "emitters.lights.patchDirectionality",
+            lights.patch_directionality,
+            PATCH_DIRECTIONALITY_RANGE,
+        ));
+        if lights.max_lights as usize > MAX_POSITIONAL_LIGHTS {
+            return Err(RenderError::Parse(format!(
+                "emitters.lights.maxLights outside 0..={MAX_POSITIONAL_LIGHTS}"
+            )));
+        }
     }
     for (name, value, range) in checks {
         if !value.is_finite() || !range.contains(&value) {
@@ -290,7 +410,7 @@ pub(crate) fn validate_emission(threshold: f32, bloom: Option<&Bloom>) -> Result
 fn resolve_emission(
     emitters: Option<&EmittersRequest>,
     bloom: Option<&BloomRequest>,
-) -> Result<(f32, Option<Bloom>), RenderError> {
+) -> Result<(f32, Option<Bloom>, Option<EmitterLights>), RenderError> {
     let threshold = emitters
         .and_then(|emitters| emitters.threshold)
         .unwrap_or(crate::DEFAULT_EMITTER_THRESHOLD);
@@ -305,8 +425,57 @@ fn resolve_emission(
             })
         }
     };
-    validate_emission(threshold, bloom.as_ref())?;
-    Ok((threshold, bloom))
+    let lights = match emitters.and_then(|emitters| emitters.lights.as_ref()) {
+        None | Some(EmitterLightsRequest::Switch(false)) => None,
+        Some(EmitterLightsRequest::Switch(true)) => Some(EmitterLights::default()),
+        Some(EmitterLightsRequest::Object(object)) => {
+            let fallback = EmitterLights::default();
+            let max_lights = object.max_lights.map_or(Ok(fallback.max_lights), |count| {
+                whole_count("emitters.lights.maxLights", count, MAX_POSITIONAL_LIGHTS)
+            })?;
+            Some(EmitterLights {
+                gain: object.gain.unwrap_or(fallback.gain),
+                max_lights,
+                patch_directionality: object
+                    .patch_directionality
+                    .unwrap_or(fallback.patch_directionality),
+            })
+        }
+    };
+    validate_emission(threshold, bloom.as_ref(), lights.as_ref())?;
+    Ok((threshold, bloom, lights))
+}
+
+/// A light's direction: finite and non-zero, kept unnormalized unless its
+/// length overflows.
+fn light_direction(direction: [f32; 3], name: &str) -> Result<glam::Vec3, RenderError> {
+    if direction.iter().any(|axis| !axis.is_finite()) {
+        return Err(RenderError::Parse(format!(
+            "{name}.direction must be finite"
+        )));
+    }
+    let mut direction = glam::Vec3::from(direction);
+    if !direction.length().is_finite() {
+        // Finite components whose length overflows: the same direction, scaled
+        // down so it still normalizes.
+        direction /= direction.abs().max_element();
+    }
+    if direction.length() < MIN_DIRECTION_LENGTH {
+        return Err(RenderError::Parse(format!(
+            "{name}.direction must be non-zero"
+        )));
+    }
+    Ok(direction)
+}
+
+/// A whole number of things, from 0 to `max`, sent as a JSON number.
+fn whole_count(name: &str, value: f32, max: usize) -> Result<u32, RenderError> {
+    if value.fract() != 0.0 || !(0.0..=max as f32).contains(&value) {
+        return Err(RenderError::Parse(format!(
+            "{name} must be a whole number from 0 to {max}"
+        )));
+    }
+    Ok(value as u32)
 }
 
 const AO_RADIUS_PIXELS_RANGE: std::ops::RangeInclusive<f32> = 1.0..=128.0;
@@ -961,7 +1130,8 @@ fn resolve_common(
         })
         .transpose()?;
 
-    let (emitter_threshold, bloom) = resolve_emission(request.emitters, request.bloom)?;
+    let (emitter_threshold, bloom, emitter_lights) =
+        resolve_emission(request.emitters, request.bloom)?;
     Ok((
         RenderOptions {
             width,
@@ -980,6 +1150,7 @@ fn resolve_common(
             ao,
             tone_mapping,
             emitter_threshold,
+            emitter_lights,
             bloom,
             world_axes: world.axes,
             ..defaults
@@ -1328,49 +1499,100 @@ fn resolve_lighting(
         (None, None) => studio.headlamp,
     };
     let requested = rig.lights.as_deref().unwrap_or_default();
+    let directional = requested
+        .iter()
+        .filter(|light| matches!(light, LightRequest::Directional(_)))
+        .count();
     let capacity = MAX_LIGHTS - usize::from(headlamp.is_some());
-    if requested.len() > capacity {
+    if directional > capacity {
         let beside = if headlamp.is_some() {
             " beside the headlamp"
         } else {
             ""
         };
         return Err(RenderError::Parse(format!(
-            "lighting.lights: at most {capacity} lights{beside}, received {}",
-            requested.len()
+            "lighting.lights: at most {capacity} lights{beside}, received {directional}"
         )));
     }
-    let mut lights = Vec::with_capacity(requested.len());
+    if requested.len() - directional > MAX_POSITIONAL_LIGHTS {
+        return Err(RenderError::Parse(format!(
+            "lighting.lights: at most {MAX_POSITIONAL_LIGHTS} point and spot lights, received {}",
+            requested.len() - directional
+        )));
+    }
+    let in_world = matches!(rig.space.as_deref(), Some("world"));
+    let to_space = |direction: glam::Vec3| {
+        if in_world {
+            world.direction(direction)
+        } else {
+            direction
+        }
+    };
+    let mut lights = Vec::with_capacity(directional);
+    let mut positional = Vec::with_capacity(requested.len() - directional);
     for (index, light) in requested.iter().enumerate() {
-        if light.direction.iter().any(|axis| !axis.is_finite()) {
-            return Err(RenderError::Parse(format!(
-                "lighting.lights[{index}].direction must be finite"
-            )));
-        }
-        let length_squared: f32 = light.direction.iter().map(|axis| axis * axis).sum();
-        if length_squared.sqrt() < MIN_DIRECTION_LENGTH {
-            return Err(RenderError::Parse(format!(
-                "lighting.lights[{index}].direction must be non-zero"
-            )));
-        }
-        if light
-            .color
+        let name = format!("lighting.lights[{index}]");
+        let direction = match light {
+            LightRequest::Directional(light) => light_direction(light.direction, &name)?,
+            _ => glam::Vec3::ZERO,
+        };
+        let (color, intensity) = match light {
+            LightRequest::Directional(light) => (light.color, None),
+            LightRequest::Point(light) => (light.color, Some(light.intensity)),
+            LightRequest::Spot(light) => (light.color, Some(light.intensity)),
+        };
+        if color
             .iter()
             .any(|channel| !channel.is_finite() || !(0.0..=MAX_LIGHT_COLOR).contains(channel))
         {
             return Err(RenderError::Parse(format!(
-                "lighting.lights[{index}].color channels outside 0..={MAX_LIGHT_COLOR}"
+                "{name}.color channels outside 0..={MAX_LIGHT_COLOR}"
             )));
         }
-        lights.push(ResolvedLight {
-            direction: if matches!(rig.space.as_deref(), Some("world")) {
-                world
-                    .direction(glam::Vec3::from(light.direction))
-                    .to_array()
-            } else {
-                light.direction
-            },
-            color: light.color,
+        let position = match light {
+            LightRequest::Directional(_) => {
+                lights.push(ResolvedLight {
+                    direction: to_space(direction).to_array(),
+                    color,
+                });
+                continue;
+            }
+            LightRequest::Point(light) => light.position,
+            LightRequest::Spot(light) => light.position,
+        };
+        let position = finite_vector(position, &format!("{name}.position"), true)
+            .map_err(RenderError::Parse)?;
+        let position = if in_world {
+            world.point(position)
+        } else {
+            position * world.length(1.0)
+        };
+        let intensity = intensity.unwrap_or_default();
+        check_range(
+            intensity,
+            &format!("{name}.intensity"),
+            &POSITIONAL_INTENSITY_RANGE,
+        )?;
+        let spot = match light {
+            LightRequest::Spot(light) => {
+                let direction = light_direction(light.direction, &name)?;
+                let angle_degrees = light.angle.unwrap_or(DEFAULT_SPOT_ANGLE);
+                check_range(angle_degrees, &format!("{name}.angle"), &SPOT_ANGLE_RANGE)?;
+                let penumbra = light.penumbra.unwrap_or(0.0);
+                check_range(penumbra, &format!("{name}.penumbra"), &SPOT_PENUMBRA_RANGE)?;
+                Some(SpotCone {
+                    direction: to_space(direction).to_array(),
+                    angle_degrees,
+                    penumbra,
+                })
+            }
+            _ => None,
+        };
+        positional.push(PositionalLight {
+            position: position.to_array(),
+            color,
+            intensity,
+            spot,
         });
     }
 
@@ -1424,6 +1646,7 @@ fn resolve_lighting(
 
     Ok(ResolvedLighting {
         lights,
+        positional,
         headlamp,
         ambient,
         environment,
@@ -1766,11 +1989,23 @@ mod tests {
             r#"{"format":"raw","bloom":{"radius":-0.1}}"#,
             r#"{"format":"raw","emitters":{"threshold":-1}}"#,
             r#"{"format":"raw","emitters":{"threshold":70000}}"#,
-            r#"{"format":"raw","emitters":{"lights":true}}"#,
+            r#"{"format":"raw","emitters":{"lights":null}}"#,
+            r#"{"format":"raw","emitters":{"lights":1}}"#,
+            r#"{"format":"raw","emitters":{"lights":{"limit":2}}}"#,
+            r#"{"format":"raw","emitters":{"lights":{"gain":-1}}}"#,
+            r#"{"format":"raw","emitters":{"lights":{"gain":1001}}}"#,
+            r#"{"format":"raw","emitters":{"lights":{"maxLights":5}}}"#,
+            r#"{"format":"raw","emitters":{"lights":{"maxLights":1.5}}}"#,
+            r#"{"format":"raw","emitters":{"lights":{"patchDirectionality":1.1}}}"#,
         ] {
             assert!(resolve(invalid).is_err(), "{invalid}");
         }
-        assert!(validate_emission(f32::NAN, None).is_err());
+        assert!(validate_emission(f32::NAN, None, None).is_err());
+        let five = EmitterLights {
+            max_lights: 5,
+            ..EmitterLights::default()
+        };
+        assert!(validate_emission(0.6, None, Some(&five)).is_err());
     }
 
     #[test]
@@ -2674,6 +2909,177 @@ mod tests {
         RenderRequest::from_json(json)
             .and_then(|request| request.resolve_options())
             .map(|options| options.lighting)
+    }
+
+    #[test]
+    fn point_and_spot_lights_resolve_beside_directional_lights() {
+        let lighting = lighting_of(
+            r#"{"lighting":{"lights":[
+                {"kind":"point","position":[1,2,3],"color":[1,0.5,0],"intensity":40},
+                {"kind":"directional","direction":[0,1,0],"color":[1,1,1]},
+                {"kind":"spot","position":[0,0,0],"direction":[0,-2,0],"color":[1,1,1],"intensity":5,"angle":30,"penumbra":0.5},
+                {"kind":"spot","position":[0,0,0],"direction":[1,0,0],"color":[1,1,1],"intensity":5}
+            ]}}"#,
+        )
+        .expect("lights");
+        assert_eq!(lighting.lights.len(), 1);
+        assert_eq!(
+            lighting.positional,
+            vec![
+                PositionalLight {
+                    position: [1.0, 2.0, 3.0],
+                    color: [1.0, 0.5, 0.0],
+                    intensity: 40.0,
+                    spot: None,
+                },
+                PositionalLight {
+                    position: [0.0; 3],
+                    color: [1.0; 3],
+                    intensity: 5.0,
+                    spot: Some(SpotCone {
+                        direction: [0.0, -2.0, 0.0],
+                        angle_degrees: 30.0,
+                        penumbra: 0.5,
+                    }),
+                },
+                PositionalLight {
+                    position: [0.0; 3],
+                    color: [1.0; 3],
+                    intensity: 5.0,
+                    spot: Some(SpotCone {
+                        direction: [1.0, 0.0, 0.0],
+                        angle_degrees: 60.0,
+                        penumbra: 0.0,
+                    }),
+                },
+            ]
+        );
+        // World-space positions convert from the caller's world; view-space
+        // ones keep its unit.
+        let world = RenderRequest::from_json(
+            r#"{"world":{"up":"+z","forward":"-y","unit":"millimeter"},"lighting":{"space":"world","lights":[
+                {"kind":"spot","position":[1000,2000,3000],"direction":[0,0,1],"color":[1,1,1],"intensity":1}]}}"#,
+        )
+        .and_then(|request| request.resolve_options())
+        .expect("world lights")
+        .lighting
+        .positional[0];
+        assert_vec3_near(world.position.into(), glam::Vec3::new(1.0, 3.0, -2.0));
+        assert_vec3_near(
+            world.spot.expect("spot").direction.into(),
+            glam::Vec3::new(0.0, 1.0, 0.0),
+        );
+        let view = RenderRequest::from_json(
+            r#"{"world":{"unit":"millimeter"},"lighting":{"lights":[
+                {"kind":"point","position":[0,0,-2000],"color":[1,1,1],"intensity":1}]}}"#,
+        )
+        .and_then(|request| request.resolve_options())
+        .expect("view lights")
+        .lighting
+        .positional[0];
+        assert_vec3_near(view.position.into(), glam::Vec3::new(0.0, 0.0, -2.0));
+        // A direction whose length overflows f32 keeps its heading.
+        let huge = RenderRequest::from_json(
+            r#"{"lighting":{"lights":[{"direction":[1e20,1e20,0],"color":[1,1,1]},
+                {"kind":"spot","position":[0,0,0],"direction":[0,-1e30,0],"color":[1,1,1],"intensity":1}]}}"#,
+        )
+        .and_then(|request| request.resolve_options())
+        .expect("huge directions")
+        .lighting;
+        assert_eq!(huge.lights[0].direction, [1.0, 1.0, 0.0]);
+        assert_eq!(
+            huge.positional[0].spot.expect("spot").direction,
+            [0.0, -1.0, 0.0]
+        );
+
+        let point = r#"{"kind":"point","position":[0,0,0],"color":[1,1,1],"intensity":1}"#;
+        let five = format!(r#"{{"lighting":{{"lights":[{}]}}}}"#, [point; 5].join(","));
+        let cases = [
+            (
+                five.as_str(),
+                "parse: lighting.lights: at most 4 point and spot lights, received 5",
+            ),
+            (
+                r#"{"lighting":{"lights":[{"kind":"point","position":[0,1e40,0],"color":[1,1,1],"intensity":1}]}}"#,
+                "parse: lighting.lights[0].position must contain three finite numbers",
+            ),
+            (
+                r#"{"lighting":{"lights":[{"kind":"point","position":[0,0,0],"color":[1,1,1],"intensity":-1}]}}"#,
+                "parse: lighting.lights[0].intensity -1 outside 0..=1000000000",
+            ),
+            (
+                r#"{"lighting":{"lights":[{"kind":"point","position":[0,0,0],"color":[1,1,33],"intensity":1}]}}"#,
+                "parse: lighting.lights[0].color channels outside 0..=32",
+            ),
+            (
+                r#"{"lighting":{"lights":[{"kind":"spot","position":[0,0,0],"direction":[0,0,0],"color":[1,1,1],"intensity":1}]}}"#,
+                "parse: lighting.lights[0].direction must be non-zero",
+            ),
+            (
+                r#"{"lighting":{"lights":[{"kind":"spot","position":[0,0,0],"direction":[0,0,1],"color":[1,1,1],"intensity":1,"angle":91}]}}"#,
+                "parse: lighting.lights[0].angle 91 outside 1..=90",
+            ),
+            (
+                r#"{"lighting":{"lights":[{"kind":"spot","position":[0,0,0],"direction":[0,0,1],"color":[1,1,1],"intensity":1,"penumbra":2}]}}"#,
+                "parse: lighting.lights[0].penumbra 2 outside 0..=1",
+            ),
+        ];
+        for (json, expected) in cases {
+            assert_eq!(
+                lighting_of(json).unwrap_err().to_string(),
+                expected,
+                "{json}"
+            );
+        }
+        for invalid in [
+            r#"{"lighting":{"lights":[{"kind":"area","position":[0,0,0],"color":[1,1,1],"intensity":1}]}}"#,
+            r#"{"lighting":{"lights":[{"kind":3,"direction":[0,0,1],"color":[1,1,1]}]}}"#,
+            r#"{"lighting":{"lights":[{"kind":"point","direction":[0,0,1],"color":[1,1,1],"intensity":1}]}}"#,
+            r#"{"lighting":{"lights":[{"kind":"point","position":[0,0,0],"color":[1,1,1]}]}}"#,
+            r#"{"lighting":{"lights":[{"kind":"directional","position":[0,0,0],"direction":[0,0,1],"color":[1,1,1]}]}}"#,
+            r#"{"lighting":{"lights":[{"kind":"spot","position":[0,0,0],"direction":[0,0,1],"color":[1,1,1],"intensity":1,"angle":null}]}}"#,
+        ] {
+            assert!(lighting_of(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn emitter_lights_resolve_defaults_and_overrides() {
+        let lights = |json: &str| {
+            RenderRequest::from_json(json)
+                .and_then(|request| request.resolve_options())
+                .expect("emitter lights")
+                .emitter_lights
+        };
+        assert_eq!(lights(r#"{"format":"raw"}"#), None);
+        assert_eq!(lights(r#"{"emitters":{"lights":false}}"#), None);
+        assert_eq!(
+            lights(r#"{"emitters":{"lights":true}}"#),
+            Some(EmitterLights::default())
+        );
+        assert_eq!(
+            lights(
+                r#"{"emitters":{"lights":{"gain":10,"maxLights":2,"patchDirectionality":0.5}}}"#
+            ),
+            Some(EmitterLights {
+                gain: 10.0,
+                max_lights: 2,
+                patch_directionality: 0.5,
+            })
+        );
+        assert_eq!(
+            lights(r#"{"emitters":{"lights":{}}}"#),
+            Some(EmitterLights::default())
+        );
+        let (batch, _, _, _) = RenderImagesRequest::from_json(
+            r#"{"format":"raw","emitters":{"lights":{"maxLights":0}},"views":[{"id":"a"}]}"#,
+        )
+        .and_then(|request| request.resolve())
+        .expect("batch");
+        assert_eq!(
+            batch.emitter_lights.map(|lights| lights.max_lights),
+            Some(0)
+        );
     }
 
     #[test]

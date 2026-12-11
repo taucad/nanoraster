@@ -128,6 +128,8 @@ pub(crate) struct SceneBuffers {
     gpu_instances: Vec<GpuInstance>,
     texture_pixels: wgpu::Buffer,
     features: ShaderFeatures,
+    /// Light-source primitive instances, for derived lights.
+    emitters: Vec<crate::emitter_lights::EmitterPatch>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -985,16 +987,27 @@ fn position_clip_planes(
 // The one definition of the `Frame` uniform (see `shader.wgsl`): two mat4 and
 // a viewport vec4, then eight Lights at a 32-byte stride, a 16-byte lighting
 // tail, `MAX_SECTION_PLANES` section planes, a 16-byte section tail, 16-byte
-// background, 16-byte display control (AO exponent, tone mapping operator) and
-// 16-byte line colour. 608 bytes at eight planes.
+// background, 16-byte display control (AO exponent, tone mapping operator,
+// light-source threshold, point and spot light count), 16-byte line colour and
+// `MAX_POSITIONAL_LIGHTS` point and spot lights at a 48-byte stride. 800 bytes
+// at eight planes.
 const FRAME_LIGHTS: usize = 36;
 const FRAME_LIGHT_STRIDE: usize = 8;
 const FRAME_TAIL: usize = 100;
 const FRAME_SECTION_PLANES: usize = 104;
 const FRAME_SECTION_TAIL: usize = FRAME_SECTION_PLANES + MAX_SECTION_PLANES * 4;
-const FRAME_FLOATS: usize = FRAME_SECTION_TAIL + 16;
+const FRAME_POSITIONAL: usize = FRAME_SECTION_TAIL + 16;
+const FRAME_POSITIONAL_STRIDE: usize = 12;
+const FRAME_FLOATS: usize =
+    FRAME_POSITIONAL + crate::MAX_POSITIONAL_LIGHTS * FRAME_POSITIONAL_STRIDE;
 
-fn frame_uniform(camera: CameraState, options: &RenderOptions) -> [f32; FRAME_FLOATS] {
+/// `derived` are the view's lights from light sources, in world space; they
+/// follow the rig's own point and spot lights.
+fn frame_uniform(
+    camera: CameraState,
+    options: &RenderOptions,
+    derived: &[crate::PositionalLight],
+) -> [f32; FRAME_FLOATS] {
     let lighting = &options.lighting;
     let mut data = [0f32; FRAME_FLOATS];
     data[..16].copy_from_slice(&(camera.projection * camera.view).to_cols_array());
@@ -1054,6 +1067,58 @@ fn frame_uniform(camera: CameraState, options: &RenderOptions) -> [f32; FRAME_FL
         crate::ToneMapping::Linear => 2,
         crate::ToneMapping::None => 3,
     });
+    // Point and spot lights in view space: position and the cone's outer
+    // cosine, axis and inner cosine, then colour times intensity and whether
+    // the cone applies. three's `SpotLight` fades over
+    // `smoothstep(cos(angle), cos(angle × (1 − penumbra)), cos θ)`.
+    let world_space = lighting.space == crate::LightingSpace::World;
+    let positional = lighting
+        .positional
+        .iter()
+        .map(|light| (light, world_space))
+        .chain(derived.iter().map(|light| (light, true)))
+        .take(crate::MAX_POSITIONAL_LIGHTS);
+    let mut positional_count = 0u32;
+    for (index, (light, world)) in positional.enumerate() {
+        let position = Vec3::from(light.position);
+        let position = if world {
+            camera.view.transform_point3(position)
+        } else {
+            position
+        };
+        let (axis, outer, inner, spot) = light.spot.map_or((Vec3::ZERO, -1.0, -1.0, 0.0), |cone| {
+            let axis = Vec3::from(cone.direction);
+            let axis = if world {
+                camera.view.transform_vector3(axis)
+            } else {
+                axis
+            };
+            let angle = cone.angle_degrees.to_radians();
+            (
+                axis.normalize_or_zero(),
+                angle.cos(),
+                (angle * (1.0 - cone.penumbra)).cos(),
+                1.0,
+            )
+        });
+        let base = FRAME_POSITIONAL + index * FRAME_POSITIONAL_STRIDE;
+        data[base..base + FRAME_POSITIONAL_STRIDE].copy_from_slice(&[
+            position.x,
+            position.y,
+            position.z,
+            outer,
+            axis.x,
+            axis.y,
+            axis.z,
+            inner,
+            light.color[0] * light.intensity,
+            light.color[1] * light.intensity,
+            light.color[2] * light.intensity,
+            spot,
+        ]);
+        positional_count += 1;
+    }
+    data[FRAME_SECTION_TAIL + 11] = f32::from_bits(positional_count);
     // Linear line colour; a negative alpha keeps each line's authored material colour.
     data[FRAME_SECTION_TAIL + 12..FRAME_SECTION_TAIL + 16].copy_from_slice(
         &options.line_color.map_or([0.0, 0.0, 0.0, -1.0], |color| {
@@ -2433,6 +2498,7 @@ impl Renderer {
         features.anisotropy_sheen |= features.clearcoat;
         SceneBuffers {
             features,
+            emitters: crate::emitter_lights::patches(scene),
             gpu_assets,
             gpu_instances,
             texture_pixels: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -2954,7 +3020,28 @@ impl Renderer {
             started,
         );
 
-        let frame_data = frame_uniform(camera, options);
+        let derived_lights = options.emitter_lights.map_or_else(Vec::new, |params| {
+            crate::emitter_lights::derive(
+                scene.emitters.iter().filter(|patch| {
+                    options.surfaces
+                        && primitive_selected(
+                            options,
+                            patch.node_index,
+                            patch.mesh_index,
+                            patch.primitive_index,
+                        )
+                }),
+                options.emitter_threshold,
+                params,
+                crate::MAX_POSITIONAL_LIGHTS
+                    - options
+                        .lighting
+                        .positional
+                        .len()
+                        .min(crate::MAX_POSITIONAL_LIGHTS),
+            )
+        });
+        let frame_data = frame_uniform(camera, options, &derived_lights);
         state
             .queue
             .write_buffer(&state.frame_buffer, 0, bytemuck::cast_slice(&frame_data));
@@ -6422,6 +6509,99 @@ mod tests {
     }
 
     #[test]
+    fn derived_lights_render_as_the_same_lights_stated_explicitly() {
+        let mut renderer =
+            pollster::block_on(Renderer::new(wgpu::PowerPreference::HighPerformance)).expect("GPU");
+        let render = |renderer: &mut Renderer, options: RenderOptions| {
+            render_test_scene(renderer, lamp_scene(), options).rgba
+        };
+        let plain = render(&mut renderer, lamp_options());
+        let derive = RenderOptions {
+            emitter_lights: Some(crate::EmitterLights::default()),
+            ..lamp_options()
+        };
+        let derived = render(&mut renderer, derive.clone());
+        // The warm lamp tints the white cube around it.
+        let warmth = |rgba: &[u8]| {
+            rgba.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|pixel| i64::from(pixel[0]) - i64::from(pixel[2]))
+                .sum::<i64>()
+        };
+        assert!(warmth(&derived) > warmth(&plain) + 1000);
+        // The seam: the same lights, stated in world space, give the same pixels.
+        let lights = crate::emitter_lights::derive(
+            &crate::emitter_lights::patches(&lamp_scene()),
+            crate::DEFAULT_EMITTER_THRESHOLD,
+            crate::EmitterLights::default(),
+            crate::MAX_POSITIONAL_LIGHTS,
+        );
+        assert_eq!(lights.len(), 1);
+        let explicit = RenderOptions {
+            lighting: crate::ResolvedLighting {
+                positional: lights.clone(),
+                space: crate::LightingSpace::World,
+                ..crate::ResolvedLighting::studio()
+            },
+            ..lamp_options()
+        };
+        assert_eq!(render(&mut renderer, explicit.clone()), derived);
+        // Explicit lights come first and fill the four slots: none is derived.
+        let full = RenderOptions {
+            lighting: crate::ResolvedLighting {
+                positional: vec![
+                    crate::PositionalLight {
+                        intensity: 0.0,
+                        ..lights[0]
+                    };
+                    crate::MAX_POSITIONAL_LIGHTS
+                ],
+                ..crate::ResolvedLighting::studio()
+            },
+            ..derive.clone()
+        };
+        assert_eq!(render(&mut renderer, full), plain);
+        // Hidden sources and threshold-excluded ones derive nothing.
+        assert_eq!(
+            render(
+                &mut renderer,
+                RenderOptions {
+                    emitter_threshold: 100.0,
+                    ..derive.clone()
+                }
+            ),
+            render(
+                &mut renderer,
+                RenderOptions {
+                    emitter_threshold: 100.0,
+                    ..lamp_options()
+                }
+            )
+        );
+        // A spot lights only its cone: aimed away from the scene, it adds nothing.
+        let away = RenderOptions {
+            lighting: crate::ResolvedLighting {
+                positional: vec![crate::PositionalLight {
+                    position: [0.0, 0.0, 3.0],
+                    color: [1.0; 3],
+                    intensity: 1000.0,
+                    spot: Some(crate::SpotCone {
+                        direction: [0.0, 0.0, 1.0],
+                        angle_degrees: 30.0,
+                        penumbra: 0.0,
+                    }),
+                }],
+                space: crate::LightingSpace::World,
+                ..crate::ResolvedLighting::studio()
+            },
+            ..lamp_options()
+        };
+        assert_eq!(render(&mut renderer, away), plain);
+        renderer.take_uncaptured().expect("no uncaptured GPU error");
+    }
+
+    #[test]
     fn section_caps_hide_the_light_sources_behind_them_from_the_bloom() {
         // A double-sided lamp cut through its middle and seen straight through
         // the cut: only the cap faces the camera, so the lamp's far wall emits
@@ -6627,6 +6807,60 @@ mod tests {
     }
 
     #[test]
+    fn frame_uniform_packs_point_and_spot_lights_in_view_space() {
+        let spot = crate::PositionalLight {
+            position: [1.0, 0.0, 0.0],
+            color: [0.5, 1.0, 0.25],
+            intensity: 4.0,
+            spot: Some(crate::SpotCone {
+                direction: [2.0, 0.0, 0.0],
+                angle_degrees: 60.0,
+                penumbra: 0.5,
+            }),
+        };
+        let point = crate::PositionalLight { spot: None, ..spot };
+        // A 90-degree yaw: world +x lands on view-space -z.
+        let camera = CameraState {
+            projection: Mat4::IDENTITY,
+            view: Mat4::from_rotation_y(std::f32::consts::FRAC_PI_2),
+            forward: Vec3::NEG_Z,
+            target_depth: 1.0,
+        };
+        let rig = |space| RenderOptions {
+            lighting: crate::ResolvedLighting {
+                positional: vec![spot],
+                space,
+                ..crate::ResolvedLighting::studio()
+            },
+            ..RenderOptions::default()
+        };
+        // View-space explicit lights are written as given; derived lights
+        // are world space and follow, up to four in all.
+        let data = frame_uniform(camera, &rig(crate::LightingSpace::View), &[point; 4]);
+        assert_eq!(data[FRAME_SECTION_TAIL + 11].to_bits(), 4);
+        let first = &data[FRAME_POSITIONAL..FRAME_POSITIONAL + FRAME_POSITIONAL_STRIDE];
+        assert_eq!(&first[..3], [1.0, 0.0, 0.0]);
+        assert!((first[3] - 0.5).abs() < 1e-6);
+        assert_eq!(&first[4..7], [1.0, 0.0, 0.0]);
+        assert!((first[7] - 30.0_f32.to_radians().cos()).abs() < 1e-6);
+        assert_eq!(&first[8..], [2.0, 4.0, 1.0, 1.0]);
+        let second = &data[FRAME_POSITIONAL + FRAME_POSITIONAL_STRIDE..][..FRAME_POSITIONAL_STRIDE];
+        assert_close(Vec3::from_slice(&second[..3]), Vec3::NEG_Z);
+        assert_eq!([second[3], second[7], second[11]], [-1.0, -1.0, 0.0]);
+        // World-space explicit lights turn with the camera, cone included.
+        let data = frame_uniform(camera, &rig(crate::LightingSpace::World), &[]);
+        assert_eq!(data[FRAME_SECTION_TAIL + 11].to_bits(), 1);
+        assert_close(
+            Vec3::from_slice(&data[FRAME_POSITIONAL..][..3]),
+            Vec3::NEG_Z,
+        );
+        assert_close(
+            Vec3::from_slice(&data[FRAME_POSITIONAL + 4..][..3]),
+            Vec3::NEG_Z,
+        );
+    }
+
+    #[test]
     fn frame_uniform_packs_the_rig_at_the_offsets_wgsl_declares() {
         use crate::{LightingSpace, ResolvedLight, ResolvedLighting};
 
@@ -6634,6 +6868,7 @@ mod tests {
         let view = Mat4::from_rotation_y(std::f32::consts::FRAC_PI_2);
         let options = RenderOptions {
             lighting: ResolvedLighting {
+                positional: Vec::new(),
                 lights: vec![ResolvedLight {
                     direction: [3.0, 0.0, 0.0],
                     color: [0.25, 0.5, 0.75],
@@ -6662,7 +6897,7 @@ mod tests {
             forward: Vec3::NEG_Z,
             target_depth: 1.0,
         };
-        let data = frame_uniform(camera, &options);
+        let data = frame_uniform(camera, &options, &[]);
         assert_close(
             Vec3::from_slice(&data[FRAME_LIGHTS..FRAME_LIGHTS + 3]),
             Vec3::NEG_Z,
@@ -6688,7 +6923,7 @@ mod tests {
         // tail and leaves the tail where `shader.wgsl` declares it.
         assert_eq!(MAX_SECTION_PLANES, 8);
         assert_eq!(FRAME_SECTION_TAIL, 136);
-        assert_eq!(FRAME_FLOATS * 4, 608);
+        assert_eq!(FRAME_FLOATS * 4, 800);
         // The AO passes own the visibility exponent; the display pass applies 1.
         assert_eq!(data[FRAME_SECTION_TAIL + 8], 1.0);
         // No line colour override: a negative alpha keeps authored colours.
@@ -6699,7 +6934,8 @@ mod tests {
                 &RenderOptions {
                     line_color: Some([1.0, 0.0, 0.0, 0.5]),
                     ..RenderOptions::default()
-                }
+                },
+                &[],
             )[FRAME_SECTION_TAIL + 12..FRAME_SECTION_TAIL + 16],
             &[1.0, 0.0, 0.0, 0.5]
         );
@@ -6714,7 +6950,8 @@ mod tests {
                         ..crate::AmbientOcclusion::default()
                     }),
                     ..RenderOptions::default()
-                }
+                },
+                &[],
             )[FRAME_SECTION_TAIL + 8],
             1.0
         );
@@ -6733,6 +6970,7 @@ mod tests {
                 }),
                 ..RenderOptions::default()
             },
+            &[],
         );
         assert_eq!(
             full[FRAME_SECTION_TAIL].to_bits(),
@@ -6746,7 +6984,7 @@ mod tests {
             );
         }
 
-        let studio = frame_uniform(camera, &RenderOptions::default());
+        let studio = frame_uniform(camera, &RenderOptions::default(), &[]);
         assert_eq!(studio[FRAME_TAIL].to_bits(), 1);
         assert_eq!(studio[FRAME_TAIL + 3], 1.0);
         // The headlamp is view space: it ignores the view matrix and its
@@ -6766,7 +7004,7 @@ mod tests {
             up_offset: 0.0,
         });
         both.lighting.environment = true;
-        let data = frame_uniform(camera, &both);
+        let data = frame_uniform(camera, &both, &[]);
         assert_eq!(data[FRAME_TAIL].to_bits(), 2);
         assert_close(
             Vec3::from_slice(&data[FRAME_LIGHTS..FRAME_LIGHTS + 3]),

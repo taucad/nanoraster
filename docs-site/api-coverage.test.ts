@@ -35,6 +35,7 @@ const tableNames = [
   'RenderImageView',
   'RenderAmbientOcclusion',
   'RenderEmitters',
+  'RenderEmitterLights',
   'RenderBloom',
   'RenderLightingRig',
   'RenderHeadlamp',
@@ -42,7 +43,9 @@ const tableNames = [
   'RenderAnalyticEnvironment',
   'RenderEnvironmentSurround',
   'RenderEnvironmentCard',
-  'RenderLight',
+  'RenderDirectionalLight',
+  'RenderPointLight',
+  'RenderSpotLight',
   'CreateRendererOptions',
   'EncodeRgbaWebpOptions',
   'AdapterInfo',
@@ -110,7 +113,8 @@ const expectedFields: Record<(typeof tableNames)[number], readonly string[]> = {
     'samples',
     'resolutionScale',
   ],
-  RenderEmitters: ['threshold'],
+  RenderEmitters: ['threshold', 'lights'],
+  RenderEmitterLights: ['gain', 'maxLights', 'patchDirectionality'],
   RenderBloom: ['strength', 'radius'],
   RenderLightingRig: ['lights', 'headlamp', 'ambient', 'environment', 'space', 'exposure'],
   RenderHeadlamp: ['intensity', 'rightOffset', 'upOffset'],
@@ -118,7 +122,9 @@ const expectedFields: Record<(typeof tableNames)[number], readonly string[]> = {
   RenderAnalyticEnvironment: ['surround', 'cards', 'intensity', 'space', 'preset'],
   RenderEnvironmentSurround: ['zenith', 'horizon', 'nadir'],
   RenderEnvironmentCard: ['direction', 'size', 'radiance', 'roundness', 'featherDegrees', 'rollDegrees'],
-  RenderLight: ['direction', 'color'],
+  RenderDirectionalLight: ['kind', 'direction', 'color'],
+  RenderPointLight: ['kind', 'position', 'color', 'intensity'],
+  RenderSpotLight: ['position', 'color', 'intensity', 'kind', 'direction', 'angle', 'penumbra'],
   CreateRendererOptions: ['powerPreference'],
   EncodeRgbaWebpOptions: ['width', 'height', 'quality', 'alpha'],
   AdapterInfo: ['backend', 'name', 'deviceType'],
@@ -313,8 +319,10 @@ describe('static agent documentation', () => {
     // the analytic environment's preset, environment, surround and card tables in place of the
     // light-card and environment tables, with five constants in place of two, bring it to 999,561 on CI;
     // the `never` fields that keep a preset and an analytic environment exclusive bring it to 1,007,152 on CI;
-    // the `emitters` and `bloom` options, their two tables and three bounds bring it to 1,041,849 on CI.
-    expect(statSync(apiHtml).size).toBeLessThan(1_044_000);
+    // the `emitters` and `bloom` options, their two tables and three bounds bring it to 1,041,849 on CI;
+    // point and spot lights and `emitters.lights`, the directional, point, spot and emitter-light
+    // tables in place of the light table, and four bounds bring it to 1,107,879 on CI.
+    expect(statSync(apiHtml).size).toBeLessThan(1_110_000);
 
     const optionsHtml = readFileSync(apiHtml, 'utf8');
     expect(optionsHtml).toContain('aria-label="RenderImageOptions properties"');

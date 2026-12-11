@@ -45,6 +45,9 @@ pub(crate) struct Material {
     /// normal scale, occlusion strength, reserved, reserved.
     pub(crate) misc: [f32; 4],
     pub(crate) textures: [TextureSlot; TEXTURE_SLOTS],
+    /// glTF material index; `None` for the default material. Derived lights
+    /// gather a light source's triangles by it, as the viewer does by material.
+    pub(crate) source_index: Option<usize>,
 }
 
 impl Default for Material {
@@ -65,6 +68,7 @@ impl Default for Material {
             iridescence: [0.0, 1.3, 100.0, 400.0],
             misc: [1.0, 1.0, 0.0, 0.0],
             textures: [TextureSlot::default(); TEXTURE_SLOTS],
+            source_index: None,
         }
     }
 }
@@ -191,6 +195,7 @@ impl Material {
                 gltf::material::AlphaMode::Blend => 2.0,
             },
             alpha_cutoff: number(&raw, "alphaCutoff", 0.5, 0.0, f32::MAX)?,
+            source_index: material.index(),
             ..Self::default()
         };
         result.coat[2] = f32::from(material.double_sided());

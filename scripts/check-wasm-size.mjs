@@ -295,7 +295,14 @@ const sizes = {
 // emission and glow entry points and mesh-target variants, the section-cap
 // mask, the bloom shader module and its five-level pass chain. Admit exactly
 // the measured deltas; headroom and compressor allowances are unchanged.
-const ceilings = { raw: 2_453_442, gzip9: 1_100_609, brotli11: 898_860 };
+// Point and spot lights and lights derived from light sources (Rust 1.99.1,
+// Node 22.23.5, 2026-12-11): same-host main c325ea1 2,451,678 / 1,105,778 /
+// 902,439 -> 2,476,495 / 1,112,607 / 908,880 (+24,817 / +6,829 / +6,441).
+// The bytes are the tagged light request and its validation, the emitter-light
+// request, the derivation and the shader's point and spot light terms. Admit
+// exactly the measured deltas; headroom and compressor allowances are
+// unchanged.
+const ceilings = { raw: 2_478_259, gzip9: 1_107_438, brotli11: 905_301 };
 
 // `raw` is the artifact and is measured exactly on each build; the ceiling
 // covers the measured host variation without a percentage allowance.

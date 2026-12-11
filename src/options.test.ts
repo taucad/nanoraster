@@ -161,7 +161,12 @@ describe('image request serialization', () => {
     for (const [options, message] of [
       [{ emitters: null }, 'emitters must be an object'],
       [{ emitters: { threshold: -1 } }, 'emitters.threshold must be between 0 and 65504'],
-      [{ emitters: { lights: true } }, 'emitters'],
+      [{ emitters: { lights: 1 } }, 'emitters.lights must be a boolean or an object'],
+      [{ emitters: { lights: { limit: 2 } } }, 'emitters.lights'],
+      [{ emitters: { lights: { gain: 1001 } } }, 'emitters.lights.gain must be between 0 and 1000'],
+      [{ emitters: { lights: { maxLights: 5 } } }, 'emitters.lights.maxLights must be between 0 and 4'],
+      [{ emitters: { lights: { maxLights: 1.5 } } }, 'emitters.lights.maxLights must be a whole number'],
+      [{ emitters: { lights: { patchDirectionality: 2 } } }, 'emitters.lights.patchDirectionality'],
       [{ bloom: null }, 'bloom must be a boolean or an object'],
       [{ bloom: 'on' }, 'bloom must be a boolean or an object'],
       [{ bloom: { strength: 4 } }, 'bloom.strength must be between 0 and 3'],
@@ -172,6 +177,74 @@ describe('image request serialization', () => {
         toImageRequestJson({ format: 'raw', ...options } as unknown as RenderImageOptions),
       ).toThrow(message);
     }
+  });
+
+  it('should serialize point, spot and derived lights and reject malformed ones by name', () => {
+    const lighting = {
+      space: 'world',
+      lights: [
+        { direction: [0, 1, 0], color: [1, 1, 1] },
+        { kind: 'directional', direction: [1, 0, 0], color: [1, 1, 1] },
+        { kind: 'point', position: [0, 0, 2], color: [1, 0.5, 0], intensity: 40 },
+        {
+          kind: 'spot',
+          position: [0, 2, 0],
+          direction: [0, -1, 0],
+          color: [1, 1, 1],
+          intensity: 4,
+          angle: 30,
+          penumbra: 1,
+        },
+      ],
+    } as const;
+    for (const lights of [true, false, {}, { gain: 10, maxLights: 0, patchDirectionality: 1 }] as const) {
+      const emitters = { lights };
+      expect(parse(toImageRequestJson({ format: 'raw', lighting, emitters }))).toEqual({
+        format: 'raw',
+        lighting,
+        emitters,
+      });
+    }
+    const point = { kind: 'point', position: [0, 0, 0], color: [1, 1, 1], intensity: 1 } as const;
+    const directional = { direction: [0, 1, 0], color: [1, 1, 1] } as const;
+    for (const [lights, message] of [
+      [[{ ...point, kind: 'area' }], 'lighting.lights[0].kind must be directional, point or spot'],
+      [[{ ...point, direction: [0, 0, 1] }], 'lighting.lights[0]'],
+      [
+        [{ ...point, position: [0, Number.NaN, 0] }],
+        'lighting.lights[0].position must contain three finite numbers',
+      ],
+      [[{ ...point, intensity: -1 }], 'lighting.lights[0].intensity must be between 0 and 1000000000'],
+      [[{ ...point, color: [1, 1, 33] }], 'lighting.lights[0].color'],
+      [
+        [{ ...point, kind: 'spot', direction: [0, 0, 0] }],
+        'lighting.lights[0].direction must not be zero length',
+      ],
+      [
+        [{ ...point, kind: 'spot', direction: [0, 0, 1], angle: 91 }],
+        'lighting.lights[0].angle must be between 1 and 90',
+      ],
+      [[{ ...point, kind: 'spot', direction: [0, 0, 1], penumbra: 2 }], 'lighting.lights[0].penumbra'],
+      [
+        Array.from({ length: 5 }, () => point),
+        'lighting.lights must contain at most 4 point and spot lights',
+      ],
+      [Array.from({ length: 8 }, () => directional), 'at most 7 lights beside the headlamp'],
+    ] as const) {
+      expect(() =>
+        toImageRequestJson({
+          format: 'raw',
+          lighting: { headlamp: {}, lights },
+        } as unknown as RenderImageOptions),
+      ).toThrow(message);
+    }
+    // Four point lights fit beside a full set of directional lights.
+    expect(() =>
+      toImageRequestJson({
+        format: 'raw',
+        lighting: { lights: [...Array.from({ length: 8 }, () => directional), point, point, point, point] },
+      }),
+    ).not.toThrow();
   });
 
   it('should serialize every tone mapping operator and reject unknown ones by name', () => {
