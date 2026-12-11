@@ -2,9 +2,9 @@
 
 use crate::encode::ImageFormat;
 use crate::{
-    AmbientOcclusion, AnalyticEnvironment, Bloom, CameraProjection, ClipPlanes, EmitterLights,
+    AmbientOcclusion, AnalyticEnvironment, BackgroundGradient, Bloom, CameraProjection, ClipPlanes, EmitterLights,
     EnvironmentCard, EnvironmentSource, EnvironmentSurround, Headlamp, LightingSpace,
-    MAX_ENVIRONMENT_CARDS, MAX_LIGHTS, MAX_POSITIONAL_LIGHTS, MAX_SECTION_PLANES, PositionalLight,
+    MAX_ENVIRONMENT_CARDS, MAX_GRADIENT_STOPS, MAX_LIGHTS, MAX_POSITIONAL_LIGHTS, MAX_SECTION_PLANES, PositionalLight,
     PrimitiveRef, RenderCamera, RenderError, RenderOptions, ResolvedLight, ResolvedLighting,
     SectionPlane, Sections, SpotCone, ToneMapping,
 };
@@ -357,6 +357,107 @@ impl<'de> Deserialize<'de> for BloomRequest {
     }
 }
 
+/// Wire shape for one gradient stop: an sRGB straight-alpha colour and its
+/// offset along the gradient line.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GradientStopRequest {
+    offset: f32,
+    color: [f32; 4],
+}
+
+/// Wire shape for a gradient `background`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GradientRequest {
+    kind: String,
+    #[serde(default, deserialize_with = "present_number")]
+    angle: Option<f32>,
+    stops: Vec<GradientStopRequest>,
+}
+
+/// `background`: a flat colour or a gradient.
+#[derive(Debug)]
+pub enum BackgroundRequest {
+    Color([f32; 4]),
+    Gradient(GradientRequest),
+}
+
+impl<'de> Deserialize<'de> for BackgroundRequest {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        if value.is_array() {
+            return <[f32; 4]>::deserialize(value)
+                .map(Self::Color)
+                .map_err(de::Error::custom);
+        }
+        GradientRequest::deserialize(value)
+            .map(Self::Gradient)
+            .map_err(de::Error::custom)
+    }
+}
+
+fn valid_color(color: [f32; 4]) -> bool {
+    color
+        .iter()
+        .all(|channel| channel.is_finite() && (0.0..=1.0).contains(channel))
+}
+
+/// The one gradient admission rule, shared by request resolution and
+/// `RenderOptions` validation.
+pub(crate) fn validate_gradient(gradient: &BackgroundGradient) -> Result<(), RenderError> {
+    if !gradient.angle.is_finite() {
+        return Err(RenderError::Parse("background.angle must be finite".into()));
+    }
+    if !(2..=MAX_GRADIENT_STOPS).contains(&gradient.stops.len()) {
+        return Err(RenderError::Parse(format!(
+            "background.stops must contain between 2 and {MAX_GRADIENT_STOPS} stops"
+        )));
+    }
+    let mut previous = 0.0;
+    for (index, (color, offset)) in gradient.stops.iter().enumerate() {
+        if !offset.is_finite() || !(previous..=1.0).contains(offset) {
+            return Err(RenderError::Parse(format!(
+                "background.stops[{index}].offset must be from {previous} to 1"
+            )));
+        }
+        if !valid_color(*color) {
+            return Err(RenderError::Parse(format!(
+                "background.stops[{index}].color channels outside 0..=1"
+            )));
+        }
+        previous = *offset;
+    }
+    Ok(())
+}
+
+fn resolve_background(
+    request: Option<&BackgroundRequest>,
+) -> Result<(Option<[f32; 4]>, Option<BackgroundGradient>), RenderError> {
+    match request {
+        None => Ok((None, None)),
+        Some(BackgroundRequest::Color(color)) => Ok((Some(*color), None)),
+        Some(BackgroundRequest::Gradient(gradient)) => {
+            if gradient.kind != "linear" {
+                return Err(RenderError::Parse(format!(
+                    "background.kind {:?} not linear",
+                    gradient.kind
+                )));
+            }
+            let resolved = BackgroundGradient {
+                angle: gradient.angle.unwrap_or(180.0),
+                stops: gradient
+                    .stops
+                    .iter()
+                    .map(|stop| (stop.color, stop.offset))
+                    .collect(),
+            };
+            validate_gradient(&resolved)?;
+            Ok((None, Some(resolved)))
+        }
+    }
+}
+
 const EMITTER_THRESHOLD_RANGE: std::ops::RangeInclusive<f32> = 0.0..=65504.0;
 const BLOOM_STRENGTH_RANGE: std::ops::RangeInclusive<f32> = 0.0..=3.0;
 const BLOOM_RADIUS_RANGE: std::ops::RangeInclusive<f32> = 0.0..=1.0;
@@ -652,7 +753,8 @@ pub struct RenderRequest {
     pub lines: Option<bool>,
     pub visible_primitives: Option<Vec<PrimitiveRefRequest>>,
     pub sections: Option<SectionsRequest>,
-    pub background: Option<[f32; 4]>,
+    #[serde(default, deserialize_with = "present")]
+    pub background: Option<BackgroundRequest>,
     pub line_color: Option<[f32; 4]>,
     pub label: Option<String>,
     pub axes: Option<bool>,
@@ -696,7 +798,8 @@ pub struct RenderImagesRequest {
     pub lines: Option<bool>,
     pub visible_primitives: Option<Vec<PrimitiveRefRequest>>,
     pub sections: Option<SectionsRequest>,
-    pub background: Option<[f32; 4]>,
+    #[serde(default, deserialize_with = "present")]
+    pub background: Option<BackgroundRequest>,
     pub line_color: Option<[f32; 4]>,
     pub axes: Option<bool>,
     pub scale_bar: Option<bool>,
@@ -763,7 +866,7 @@ struct CommonRequest<'a> {
     lines: Option<bool>,
     visible_primitives: Option<&'a [PrimitiveRefRequest]>,
     sections: Option<&'a SectionsRequest>,
-    background: Option<[f32; 4]>,
+    background: Option<&'a BackgroundRequest>,
     line_color: Option<[f32; 4]>,
     axes: Option<bool>,
     /// Whether the shared width/height must clear the annotated minimum. Only
@@ -808,7 +911,7 @@ impl RenderRequest {
             lines: self.lines,
             visible_primitives: self.visible_primitives.as_deref(),
             sections: self.sections.as_ref(),
-            background: self.background,
+            background: self.background.as_ref(),
             line_color: self.line_color,
             axes: self.axes,
             annotated: self.axes.unwrap_or(false)
@@ -925,7 +1028,7 @@ impl RenderImagesRequest {
             lines: self.lines,
             visible_primitives: self.visible_primitives.as_deref(),
             sections: self.sections.as_ref(),
-            background: self.background,
+            background: self.background.as_ref(),
             line_color: self.line_color,
             axes: self.axes,
             annotated: false,
@@ -1004,14 +1107,10 @@ fn resolve_common(
             LINE_WIDTH_RANGE.end()
         )));
     }
-    for (name, color) in [
-        ("background", request.background),
-        ("lineColor", request.line_color),
-    ] {
+    let (background, background_gradient) = resolve_background(request.background)?;
+    for (name, color) in [("background", background), ("lineColor", request.line_color)] {
         if let Some(color) = color
-            && color
-                .iter()
-                .any(|channel| !channel.is_finite() || !(0.0..=1.0).contains(channel))
+            && !valid_color(color)
         {
             return Err(RenderError::Parse(format!("{name} channels outside 0..=1")));
         }
@@ -1142,7 +1241,8 @@ fn resolve_common(
             lines: request.lines.unwrap_or(true),
             visible_primitives,
             sections,
-            background: request.background,
+            background,
+            background_gradient,
             line_color: request.line_color,
             axes,
             scale_bar,
@@ -1943,6 +2043,81 @@ mod tests {
             .resolve()
             .expect("disabled AO");
         assert_eq!(disabled.ao.expect("runtime controls").intensity, 0.0);
+    }
+
+    #[test]
+    fn gradient_backgrounds_resolve_and_reject_bad_values() {
+        let resolve =
+            |json: &str| RenderRequest::from_json(json).and_then(|request| request.resolve());
+        let (flat, _) = resolve(r#"{"format":"raw","background":[0,0.5,1,1]}"#).expect("flat");
+        assert_eq!(flat.background, Some([0.0, 0.5, 1.0, 1.0]));
+        assert_eq!(flat.background_gradient, None);
+        let (gradient, _) = resolve(
+            r#"{"format":"raw","background":{"kind":"linear","stops":[{"offset":0,"color":[1,1,1,1]},{"offset":1,"color":[0,0,0,0.5]}]}}"#,
+        )
+        .expect("gradient");
+        assert_eq!(gradient.background, None);
+        let resolved = gradient.background_gradient.expect("gradient resolved");
+        assert_eq!(resolved.angle, 180.0);
+        assert_eq!(
+            resolved.stops,
+            vec![([1.0; 4], 0.0), ([0.0, 0.0, 0.0, 0.5], 1.0)]
+        );
+        assert!(!resolved.is_opaque());
+        let (batch, _, _, _) = RenderImagesRequest::from_json(
+            r#"{"format":"raw","background":{"kind":"linear","angle":90,"stops":[{"offset":0,"color":[1,1,1,1]},{"offset":0,"color":[0,0,0,1]}]},"views":[{"id":"a"}]}"#,
+        )
+        .and_then(|request| request.resolve())
+        .expect("batch gradient");
+        let batch = batch.background_gradient.expect("batch gradient resolved");
+        assert_eq!(batch.angle, 90.0);
+        assert!(batch.is_opaque());
+        let stop = |offset: &str, color: &str| format!(r#"{{"offset":{offset},"color":{color}}}"#);
+        let white = "[1,1,1,1]";
+        for (stops, kind, message) in [
+            (vec![stop("0", white)], "linear", "between 2 and 8 stops"),
+            (vec![stop("0", white); 9], "linear", "between 2 and 8 stops"),
+            (
+                vec![stop("0.5", white), stop("0.25", white)],
+                "linear",
+                "stops[1].offset must be from 0.5 to 1",
+            ),
+            (
+                vec![stop("0", white), stop("1.5", white)],
+                "linear",
+                "stops[1].offset must be from 0 to 1",
+            ),
+            (
+                vec![stop("0", "[2,0,0,1]"), stop("1", white)],
+                "linear",
+                "stops[0].color channels outside 0..=1",
+            ),
+            (vec![stop("0", white), stop("1", white)], "radial", "not linear"),
+        ] {
+            let json = format!(
+                r#"{{"format":"raw","background":{{"kind":"{kind}","stops":[{}]}}}}"#,
+                stops.join(",")
+            );
+            let error = resolve(&json).expect_err(&json).to_string();
+            assert!(error.contains(message), "{json}: {error}");
+        }
+        for json in [
+            r#"{"format":"raw","background":{"kind":"linear","stops":[],"extra":1}}"#,
+            r#"{"format":"raw","background":[1,1,1]}"#,
+            r#"{"format":"raw","background":null}"#,
+        ] {
+            assert!(resolve(json).is_err(), "{json}");
+        }
+        let not_finite = BackgroundGradient {
+            angle: f32::INFINITY,
+            stops: resolved.stops,
+        };
+        assert!(
+            validate_gradient(&not_finite)
+                .expect_err("infinite angle")
+                .to_string()
+                .contains("background.angle must be finite")
+        );
     }
 
     #[test]
@@ -3488,7 +3663,7 @@ mod tests {
             },
             RenderRequest {
                 format: png(),
-                background: Some([0.0, 0.0, f32::NAN, 1.0]),
+                background: Some(BackgroundRequest::Color([0.0, 0.0, f32::NAN, 1.0])),
                 ..Default::default()
             },
         ] {

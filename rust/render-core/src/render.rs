@@ -488,6 +488,8 @@ struct DeviceState {
     pipelines: Vec<(u64, PipelinePair)>,
     ao_pipelines: Option<AoPipelines>,
     bloom_pipelines: Option<crate::bloom::BloomPipelines>,
+    /// The gradient output composite, built for the first gradient.
+    scene_output: Option<crate::scene_output::SceneOutput>,
     /// Last-used target set, keyed on (width, height).
     targets: Option<SizedTargets>,
 }
@@ -1823,6 +1825,90 @@ fn frame_group(
     })
 }
 
+/// Group 3's resources for every surface and screen pass: texture pixels,
+/// the opaque scene and its sampler, the composite, AO, the emission and the
+/// glow. The gradient output composite binds these and its own.
+pub(crate) fn scene_layout_entries() -> Vec<wgpu::BindGroupLayoutEntry> {
+    vec![
+        wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: true },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        },
+        wgpu::BindGroupLayoutEntry {
+            binding: 1,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        },
+        wgpu::BindGroupLayoutEntry {
+            binding: 2,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            count: None,
+        },
+        wgpu::BindGroupLayoutEntry {
+            binding: 3,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        },
+        wgpu::BindGroupLayoutEntry {
+            binding: 4,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        },
+        wgpu::BindGroupLayoutEntry {
+            binding: 5,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        },
+        wgpu::BindGroupLayoutEntry {
+            binding: 6,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        },
+        wgpu::BindGroupLayoutEntry {
+            binding: 7,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        },
+    ]
+}
+
 impl DeviceState {
     /// Bind the environment this view's rig lights with, prefiltering an
     /// analytic environment the first time it appears.
@@ -2051,84 +2137,7 @@ impl DeviceState {
 
         let scene_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("material maps and transmission"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 4,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 5,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 6,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 7,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-            ],
+            entries: &scene_layout_entries(),
         });
         let scene_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("screen refraction"),
@@ -2211,6 +2220,7 @@ impl DeviceState {
             pipelines: Vec::new(),
             ao_pipelines: None,
             bloom_pipelines: None,
+            scene_output: None,
             targets: None,
         })
     }
@@ -3004,6 +3014,36 @@ impl Renderer {
         let pipeline_index =
             self.ensure_pipelines(line_width_px(options), wireframe, scene.features, emission);
         self.state.select_environment(&options.lighting);
+        let output_flags = crate::scene_output::OutputFlags::of(options, emission.glow);
+        if let Some(flags) = output_flags {
+            let state = &mut self.state;
+            let output = state.scene_output.get_or_insert_with(|| {
+                crate::scene_output::SceneOutput::new(
+                    &state.device,
+                    [
+                        include_str!("shader.wgsl"),
+                        include_str!("physical.wgsl"),
+                        include_str!("lighting.wgsl"),
+                        include_str!("mesh_color.wgsl"),
+                        include_str!("scene_output.wgsl"),
+                    ]
+                    .concat(),
+                    [&state.frame_layout, &state.prim_layout, &state.object_layout],
+                )
+            });
+            output.pipeline(&state.device, flags, COLOR_FORMAT);
+            if let Some(gradient) = &options.background_gradient {
+                state.queue.write_buffer(
+                    &output.uniform,
+                    0,
+                    bytemuck::cast_slice(&crate::scene_output::uniform(
+                        gradient,
+                        options.width,
+                        options.height,
+                    )),
+                );
+            }
+        }
         let slot = self
             .state
             .targets
@@ -3058,14 +3098,12 @@ impl Renderer {
             .bloom
             .as_ref()
             .map_or(&state.empty_scene, crate::bloom::BloomTargets::glow);
-        let scene_group = |opaque: &wgpu::TextureView,
-                           composite: &wgpu::TextureView,
-                           ao: &wgpu::TextureView,
-                           post: bool| {
-            state.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("capture material resources"),
-                layout: &state.scene_layout,
-                entries: &[
+        let scene_bind_group = |opaque: &wgpu::TextureView,
+                                composite: &wgpu::TextureView,
+                                ao: &wgpu::TextureView,
+                                post: bool,
+                                output: Option<&crate::scene_output::SceneOutput>| {
+            let mut entries = vec![
                     wgpu::BindGroupEntry {
                         binding: 0,
                         resource: scene.texture_pixels.as_entire_binding(),
@@ -3110,8 +3148,24 @@ impl Renderer {
                             &state.empty_scene
                         }),
                     },
-                ],
+            ];
+            if let Some(output) = output {
+                entries.push(wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: output.uniform.as_entire_binding(),
+                });
+            }
+            state.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("capture material resources"),
+                layout: output.map_or(&state.scene_layout, |output| &output.layout),
+                entries: &entries,
             })
+        };
+        let scene_group = |opaque: &wgpu::TextureView,
+                           composite: &wgpu::TextureView,
+                           ao: &wgpu::TextureView,
+                           post: bool| {
+            scene_bind_group(opaque, composite, ao, post, None)
         };
         let empty_resources = scene_group(
             &state.empty_scene,
@@ -3494,6 +3548,17 @@ impl Renderer {
             &state.empty_ao,
             true,
         );
+        let scene_output = output_flags.map(|flags| {
+            let output = state.scene_output.as_ref().expect("scene output ensured above");
+            let group = scene_bind_group(
+                &state.empty_scene,
+                &targets.opaque_view,
+                &state.empty_ao,
+                true,
+                Some(output),
+            );
+            (output.cached(flags), group)
+        });
         for (label, view, resources) in [
             ("display transform", &targets.display_view, &final_resources),
             (
@@ -3532,7 +3597,12 @@ impl Renderer {
             pass.set_bind_group(1, &state.default_material, &[]);
             pass.set_bind_group(2, &state.identity_object, &[]);
             if output {
-                pass.set_pipeline(&pair.output);
+                if let Some((pipeline, group)) = &scene_output {
+                    pass.set_pipeline(pipeline);
+                    pass.set_bind_group(3, group, &[]);
+                } else {
+                    pass.set_pipeline(&pair.output);
+                }
                 pass.draw(0..3, 0..1);
             } else if std::ptr::eq(view, &targets.display_view) {
                 pass.set_pipeline(&pair.screen);
@@ -3608,7 +3678,10 @@ impl Renderer {
             height: options.height,
             unpadded_bytes_per_row: targets.unpadded_bytes_per_row,
             padded_bytes_per_row: targets.padded_bytes_per_row,
-            opaque_background: clear_color(options).a == 1.0,
+            opaque_background: options
+                .background_gradient
+                .as_ref()
+                .map_or(clear_color(options).a == 1.0, crate::BackgroundGradient::is_opaque),
         };
         Ok(in_flight)
     }
@@ -6304,6 +6377,101 @@ mod tests {
             "exercise partial coverage, not just opaque pixels"
         );
         assert!(unlike_linear > 0, "a linear-light blend would pass too");
+        renderer.destroy();
+    }
+
+    #[test]
+    fn gradient_background_matches_the_viewer_backdrop_and_keeps_the_frame() {
+        // The viewer's dark backdrop: four stops interpolated in display sRGB
+        // down the image, dithered by half an 8-bit step.
+        let stops = [
+            ([0x19_u8, 0x19, 0x1c], 0.0_f32),
+            ([0x1d, 0x1e, 0x21], 0.3),
+            ([0x2b, 0x2c, 0x31], 0.78),
+            ([0x2f, 0x30, 0x35], 1.0),
+        ];
+        let gradient = crate::BackgroundGradient {
+            angle: 180.0,
+            stops: stops
+                .iter()
+                .map(|(rgb, offset)| {
+                    let [r, g, b] = rgb.map(|channel: u8| f32::from(channel) / 255.0);
+                    ([r, g, b, 1.0], *offset)
+                })
+                .collect(),
+        };
+        let mut renderer =
+            pollster::block_on(Renderer::new(wgpu::PowerPreference::HighPerformance)).expect("GPU");
+        let mut options = physical_options();
+        options.surfaces = true;
+        options.background = Some([1.0, 0.0, 0.0, 1.0]);
+        let flat = render_test_scene(&mut renderer, cube_with_edges(false), options.clone());
+        options.background = None;
+        options.background_gradient = Some(gradient.clone());
+        let shown = render_test_scene(&mut renderer, cube_with_edges(false), options.clone());
+        let (width, height) = (options.width as usize, options.height as usize);
+        let expected = |row: usize, channel: usize| {
+            let y = (row as f64 + 0.5) / height as f64;
+            let mut value = f64::from(stops[0].0[channel]) / 255.0;
+            for pair in stops.windows(2) {
+                let (start, end) = (f64::from(pair[0].1), f64::from(pair[1].1));
+                let t = ((y - start) / (end - start).max(1e-6)).clamp(0.0, 1.0);
+                value += (f64::from(pair[1].0[channel]) / 255.0 - value) * t;
+            }
+            value * 255.0
+        };
+        let mut dithered = 0;
+        for (index, (flat, shown)) in flat
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(shown.rgba.as_chunks::<4>().0)
+            .enumerate()
+        {
+            assert_eq!(shown[3], 255);
+            if flat[..3] == [255, 0, 0] {
+                for channel in 0..3 {
+                    let error = f64::from(shown[channel]) - expected(index / width, channel);
+                    // Half a step of dither, half a step of rounding.
+                    assert!(error.abs() <= 1.1, "row {} channel {channel}: {error}", index / width);
+                    dithered += usize::from(error.abs() > 0.5);
+                }
+            } else if flat[3] == 255 && flat[..3] == shown[..3] {
+                continue;
+            }
+        }
+        assert!(dithered > 0, "the dither reaches the output");
+        // A bottom-to-top gradient mirrors the rows of the background.
+        options.background_gradient = Some(crate::BackgroundGradient {
+            angle: 0.0,
+            ..gradient
+        });
+        let mirrored = render_test_scene(&mut renderer, cube_with_edges(false), options);
+        let row = |image: &Rendered, row: usize| image.rgba[row * width * 4..row * width * 4 + 4].to_vec();
+        assert!(row(&mirrored, 0)[2] > row(&mirrored, height - 1)[2]);
+        assert!(row(&shown, 0)[2] < row(&shown, height - 1)[2]);
+        renderer.destroy();
+    }
+
+    #[test]
+    fn translucent_gradients_keep_their_transparency_and_glow_over_them() {
+        let mut renderer =
+            pollster::block_on(Renderer::new(wgpu::PowerPreference::HighPerformance)).expect("GPU");
+        let mut options = lamp_options();
+        options.background_gradient = Some(crate::BackgroundGradient {
+            angle: 90.0,
+            stops: vec![([0.0, 0.0, 1.0, 0.0], 0.0), ([0.0, 0.0, 1.0, 0.5], 1.0)],
+        });
+        let shown = render_test_scene(&mut renderer, lamp_scene(), options.clone());
+        let width = options.width as usize;
+        let alpha = |image: &Rendered, x: usize| image.rgba[(width * 4 + x * 4) + 3];
+        assert!(alpha(&shown, 0) <= 1);
+        assert!((120..=135).contains(&alpha(&shown, width - 1)));
+        options.bloom = Some(crate::Bloom::default());
+        let glowing = render_test_scene(&mut renderer, lamp_scene(), options.clone());
+        assert_ne!(shown.rgba, glowing.rgba);
+        assert!(alpha(&glowing, 0) >= alpha(&shown, 0));
         renderer.destroy();
     }
 

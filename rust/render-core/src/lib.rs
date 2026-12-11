@@ -20,6 +20,7 @@ mod lighting;
 mod material;
 mod options;
 mod render;
+mod scene_output;
 mod section;
 mod texture;
 
@@ -430,6 +431,30 @@ impl Default for Bloom {
     }
 }
 
+/// A linear gradient behind the whole image, as CSS `linear-gradient` draws
+/// it and the Tau viewer draws its backdrop: interpolated in sRGB with
+/// premultiplied alpha, then dithered by up to half an 8-bit step.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BackgroundGradient {
+    /// Direction of the gradient line in degrees, as CSS measures it: 180 runs
+    /// top to bottom.
+    pub angle: f32,
+    /// Two to [`MAX_GRADIENT_STOPS`] stops: sRGB straight-alpha `[r, g, b, a]`
+    /// and an offset from 0 to 1, offsets ascending.
+    pub stops: Vec<([f32; 4], f32)>,
+}
+
+impl BackgroundGradient {
+    /// Whether every stop is opaque, so the image is too.
+    #[must_use]
+    pub fn is_opaque(&self) -> bool {
+        self.stops.iter().all(|(color, _)| color[3] >= 1.0)
+    }
+}
+
+/// Most stops a background gradient takes.
+pub const MAX_GRADIENT_STOPS: usize = 8;
+
 /// The Tau viewer's light-source threshold: a material is a light source when
 /// the peak channel of its emissive colour times its emissive strength reaches it.
 pub const DEFAULT_EMITTER_THRESHOLD: f32 = 0.6;
@@ -509,8 +534,10 @@ pub struct RenderOptions {
     /// Background clear color as sRGB straight-alpha `[r, g, b, a]` in 0..=1;
     /// `None` renders on transparent. The image is blended onto it in sRGB,
     /// as a browser shows the transparent image over that colour. JPEG output
-    /// requires an opaque one.
+    /// requires an opaque one. [`Self::background_gradient`] replaces it.
     pub background: Option<[f32; 4]>,
+    /// A gradient background in place of [`Self::background`].
+    pub background_gradient: Option<BackgroundGradient>,
     /// Line colour as sRGB straight-alpha `[r, g, b, a]` in 0..=1, replacing
     /// every authored line material's colour; `None` keeps the authored colours.
     pub line_color: Option<[f32; 4]>,
@@ -555,6 +582,7 @@ impl Default for RenderOptions {
             visible_primitives: None,
             sections: None,
             background: None,
+            background_gradient: None,
             line_color: None,
             label: None,
             axes: false,
@@ -705,6 +733,10 @@ fn validate_options(options: &RenderOptions) -> Result<(), RenderError> {
         ));
     }
     options.ao.as_ref().map_or(Ok(()), options::validate_ao)?;
+    options
+        .background_gradient
+        .as_ref()
+        .map_or(Ok(()), options::validate_gradient)?;
     options::validate_emission(
         options.emitter_threshold,
         options.bloom.as_ref(),
@@ -1614,6 +1646,13 @@ mod tests {
                 bloom: Some(Bloom {
                     strength: f32::INFINITY,
                     ..Bloom::default()
+                }),
+                ..RenderOptions::default()
+            },
+            RenderOptions {
+                background_gradient: Some(BackgroundGradient {
+                    angle: 180.0,
+                    stops: vec![([1.0; 4], 0.0)],
                 }),
                 ..RenderOptions::default()
             },
