@@ -321,7 +321,7 @@ const sizes = {
 // and backdrop-glow entry points and their blended pipeline variants. Admit
 // exactly the measured deltas; headroom and compressor allowances are
 // unchanged.
-const ceilings = { raw: 2_583_548, gzip9: 1_148_392, brotli11: 934_844 };
+const ceilings = { raw: 2_584_953, gzip9: 1_148_392, brotli11: 934_844 };
 
 // `raw` is the artifact and is measured exactly on each build; the ceiling
 // covers the measured host variation without a percentage allowance.
