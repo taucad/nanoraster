@@ -1,8 +1,13 @@
-// The output composite for a gradient background or a ground, built only for
-// requests that ask for one: the frame over the background, as `fs_output`,
-// with the Tau viewer's floor composite (`ground-shadow-composite.ts`) and
-// light pool (`ground-light-pool.ts`) under it, then the light sources' glow,
-// as `fs_output_glow`.
+// The backdrop and output composite for an opaque or gradient background or a
+// ground, built only for requests that ask for one. An opaque backdrop is the
+// Tau viewer's scene pass: the background, with its floor composite
+// (`ground-shadow-composite.ts`) and light pool (`ground-light-pool.ts`),
+// lies under the display-transformed surfaces in linear light (`fs_backdrop`)
+// and the glow screen-blends over them (`fs_backdrop_glow`), before FXAA and
+// the edges, so anti-aliased silhouettes blend with what is behind them as the
+// viewer's do. A translucent background keeps the transparent canvas's page
+// composite: the frame over the background in display sRGB, as `fs_output`,
+// the floor under it, then the glow, as `fs_output_glow`.
 
 struct SceneOutput {
     // xy = gradient line direction over its length in pixels, z = the line
@@ -45,6 +50,7 @@ struct SceneOutput {
 override OUTPUT_GRADIENT: bool = false;
 override OUTPUT_GLOW: bool = false;
 override OUTPUT_GROUND: bool = false;
+override OUTPUT_UNDER: bool = false;
 
 // Interleaved gradient noise in [0, 1) at a pixel, the Tau viewer's dither.
 fn pixel_noise(position: vec2<f32>) -> f32 {
@@ -228,8 +234,34 @@ fn floor_over(position: vec2<f32>, behind: vec4<f32>, under: vec4<f32>) -> vec4<
     return color;
 }
 
+// The opaque backdrop at a pixel, premultiplied linear: the background and,
+// with a ground, the floor and its pool over it. Its blend puts it under the
+// surfaces, `surface + backdrop·(1 − coverage)`, as the viewer's scene pass
+// draws the backdrop behind the model and restores it where nothing covers it.
+@fragment
+fn fs_backdrop(in: ScreenOut) -> @location(0) vec4<f32> {
+    let background = scene_background(in.position.xy);
+    let under = vec4<f32>(background.rgb, 1.0);
+    if (OUTPUT_GROUND) {
+        return floor_over(in.position.xy, display_background(in.position.xy), under);
+    }
+    return under;
+}
+
+// The light sources' bloom, tone-mapped, for the screen blend over the frame
+// after the backdrop, as the viewer adds its glow after the page restore.
+@fragment
+fn fs_backdrop_glow(in: ScreenOut) -> @location(0) vec4<f32> {
+    return vec4<f32>(saturate(tone_map(textureSampleLevel(glow_scene, scene_sampler, in.uv, 0.0).rgb,
+        frame.exposure, bitcast<u32>(frame.display.y))), 0.0);
+}
+
 @fragment
 fn fs_output_scene(in: ScreenOut) -> @location(0) vec4<f32> {
+    if (OUTPUT_UNDER) {
+        // The backdrop is already under the frame: only the encode remains.
+        return textureLoad(composite_scene, vec2<i32>(in.position.xy), 0);
+    }
     var background = scene_background(in.position.xy);
     var color: vec4<f32>;
     if (OUTPUT_GROUND) {

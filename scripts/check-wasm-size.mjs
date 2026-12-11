@@ -315,7 +315,13 @@ const sizes = {
 // and blur pipelines with their shader module, and the floor composite in the
 // scene-output shader. Admit exactly the measured deltas; headroom and
 // compressor allowances are unchanged.
-const ceilings = { raw: 2_581_115, gzip9: 1_146_845, brotli11: 933_695 };
+// Opaque backdrop under the surfaces (Rust 1.99.1, Node 22.23.5, 2026-12-11):
+// same-host main 7a9cd59 2,579,710 / 1,152,377 / 937,152 -> 2,583,548 /
+// 1,153,924 / 938,301 (+3,838 / +1,547 / +1,149). The bytes are the backdrop
+// and backdrop-glow entry points and their blended pipeline variants. Admit
+// exactly the measured deltas; headroom and compressor allowances are
+// unchanged.
+const ceilings = { raw: 2_584_953, gzip9: 1_148_392, brotli11: 934_844 };
 
 // `raw` is the artifact and is measured exactly on each build; the ceiling
 // covers the measured host variation without a percentage allowance.

@@ -302,8 +302,8 @@ export type RenderEmitterLights = {
 
 /**
  * Selective bloom: three.js `BloomNode` over the emission of light
- * sources alone, tone-mapped and screen-blended over the finished image and
- * its background, as the Tau viewer draws its glow. Over a transparent
+ * sources alone, tone-mapped and screen-blended over the image and its
+ * background, as the Tau viewer draws its glow. Over a transparent
  * background the halo carries its own coverage. It adds no pass while no
  * visible material is a light source. Defaults are the Tau viewer's.
  *
@@ -389,7 +389,8 @@ export type RenderGroundLight = {
 /**
  * The ground's occlusion of the model:
  * `1 − strength × exp(−height / falloff) × mix(upward, 1, downward)` on
- * indirect light, and 60% of it on the directional lights.
+ * indirect light; direct light keeps its strength, as the viewer's headlamp
+ * does.
  *
  * @public
  */
@@ -696,8 +697,10 @@ type RenderImageSharedOptions = {
    */
   readonly sections?: RenderSections;
   /**
-   * Transparent by default; otherwise a colour or a gradient. The image is
-   * blended onto it in sRGB, as a browser shows the transparent image over it.
+   * Transparent by default; otherwise a colour or a gradient. An opaque one
+   * lies behind the surfaces in linear light before anti-aliasing and the
+   * edges, as the Tau viewer draws its backdrop; a translucent one takes the
+   * image blended onto it in sRGB, as a browser shows a transparent image.
    * @default transparent
    */
   readonly background?: RenderColor | RenderGradient;

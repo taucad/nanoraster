@@ -1,7 +1,7 @@
-//! The output composite for a gradient background or a ground
-//! (`scene_output.wgsl`). It
-//! compiles from its own module, built for the first request that needs it,
-//! so every other request keeps its module, pipelines and bytes.
+//! The backdrop and output composite for an opaque or gradient background or
+//! a ground (`scene_output.wgsl`). It compiles from its own module, built for
+//! the first request that needs it, so every other request keeps its module,
+//! pipelines and bytes.
 
 use crate::{BackgroundGradient, MAX_GRADIENT_STOPS, RenderOptions};
 
@@ -14,18 +14,39 @@ pub(crate) struct OutputFlags {
     pub(crate) glow: bool,
     /// The ground's floor composite and light pool.
     pub(crate) ground: bool,
+    /// An opaque backdrop: the background, floor and glow composite under the
+    /// surfaces in linear light before FXAA, as the Tau viewer's scene pass
+    /// draws them, and the output pass only encodes the finished frame.
+    pub(crate) under: bool,
 }
 
 impl OutputFlags {
     /// The flags a view needs, or `None` while `fs_output` alone serves it.
     pub(crate) fn of(options: &RenderOptions, glow: bool, ground: bool) -> Option<Self> {
         let gradient = options.background_gradient.is_some();
-        (gradient || ground).then_some(Self {
+        let under = options.background_gradient.as_ref().map_or_else(
+            || options.background.is_some_and(|color| color[3] >= 1.0),
+            BackgroundGradient::is_opaque,
+        );
+        (gradient || ground || under).then_some(Self {
             gradient,
             glow,
             ground,
+            under,
         })
     }
+}
+
+/// The pipelines of one set of [`OutputFlags`].
+pub(crate) struct OutputPipelines {
+    /// The output composite (`fs_output_scene`) into the encoded target.
+    pub(crate) output: wgpu::RenderPipeline,
+    /// For an opaque backdrop: the backdrop and floor blended under the
+    /// display-transformed surfaces (`fs_backdrop`).
+    pub(crate) backdrop: Option<wgpu::RenderPipeline>,
+    /// For an opaque backdrop with glow: the glow screen-blended over them
+    /// (`fs_backdrop_glow`).
+    pub(crate) glow: Option<wgpu::RenderPipeline>,
 }
 
 /// Floats in the `SceneOutput` uniform: the gradient line, eight stop colours
@@ -41,7 +62,7 @@ pub(crate) struct SceneOutput {
     pub(crate) layout: wgpu::BindGroupLayout,
     pipeline_layout: wgpu::PipelineLayout,
     pub(crate) uniform: wgpu::Buffer,
-    pipelines: Vec<(OutputFlags, wgpu::RenderPipeline)>,
+    pipelines: Vec<(OutputFlags, OutputPipelines)>,
 }
 
 impl SceneOutput {
@@ -106,24 +127,29 @@ impl SceneOutput {
         }
     }
 
-    /// The composite pipeline for these flags, built on first use.
+    /// The composite pipelines for these flags, built on first use. The
+    /// backdrop pipelines draw into the display-transform pass, so they take
+    /// its `hdr` colour and `depth` formats.
     pub(crate) fn pipeline(
         &mut self,
         device: &wgpu::Device,
         flags: OutputFlags,
         format: wgpu::TextureFormat,
-    ) -> &wgpu::RenderPipeline {
-        let index = if let Some(index) = self.pipelines.iter().position(|(kept, _)| *kept == flags)
-        {
-            index
-        } else {
-            let constants = [
-                ("OUTPUT_GRADIENT", f64::from(u8::from(flags.gradient))),
-                ("OUTPUT_GLOW", f64::from(u8::from(flags.glow))),
-                ("OUTPUT_GROUND", f64::from(u8::from(flags.ground))),
-            ];
-            let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("scene output composite"),
+        hdr: wgpu::TextureFormat,
+        depth: wgpu::TextureFormat,
+    ) {
+        if self.pipelines.iter().any(|(kept, _)| *kept == flags) {
+            return;
+        }
+        let constants = [
+            ("OUTPUT_GRADIENT", f64::from(u8::from(flags.gradient))),
+            ("OUTPUT_GLOW", f64::from(u8::from(flags.glow))),
+            ("OUTPUT_GROUND", f64::from(u8::from(flags.ground))),
+            ("OUTPUT_UNDER", f64::from(u8::from(flags.under))),
+        ];
+        let make = |label, entry_point, format, blend, depth: Option<wgpu::TextureFormat>| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
                 layout: Some(&self.pipeline_layout),
                 vertex: wgpu::VertexState {
                     module: &self.module,
@@ -133,31 +159,86 @@ impl SceneOutput {
                 },
                 fragment: Some(wgpu::FragmentState {
                     module: &self.module,
-                    entry_point: Some("fs_output_scene"),
+                    entry_point: Some(entry_point),
                     compilation_options: wgpu::PipelineCompilationOptions {
                         constants: &constants,
                         ..Default::default()
                     },
                     targets: &[Some(wgpu::ColorTargetState {
                         format,
-                        blend: None,
+                        blend,
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
                 }),
                 primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: None,
+                depth_stencil: depth.map(|format| wgpu::DepthStencilState {
+                    format,
+                    depth_write_enabled: Some(false),
+                    depth_compare: Some(wgpu::CompareFunction::Always),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
                 multisample: wgpu::MultisampleState::default(),
                 multiview_mask: None,
                 cache: None,
-            });
-            self.pipelines.push((flags, pipeline));
-            self.pipelines.len() - 1
+            })
         };
-        &self.pipelines[index].1
+        // Under: what the surfaces leave uncovered shows the backdrop,
+        // `surface + backdrop·(1 − coverage)` in premultiplied linear light.
+        let under = wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::OneMinusDstAlpha,
+            dst_factor: wgpu::BlendFactor::One,
+            operation: wgpu::BlendOperation::Add,
+        };
+        let keep_alpha = wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::Zero,
+            dst_factor: wgpu::BlendFactor::One,
+            operation: wgpu::BlendOperation::Add,
+        };
+        // Screen: `frame·(1 − glow) + glow`, keeping the frame's coverage.
+        let screen = wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::OneMinusSrc,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: keep_alpha,
+        };
+        let pipelines = OutputPipelines {
+            output: make(
+                "scene output composite",
+                "fs_output_scene",
+                format,
+                None,
+                None,
+            ),
+            backdrop: flags.under.then(|| {
+                make(
+                    "scene backdrop",
+                    "fs_backdrop",
+                    hdr,
+                    Some(wgpu::BlendState {
+                        color: under,
+                        alpha: under,
+                    }),
+                    Some(depth),
+                )
+            }),
+            glow: (flags.under && flags.glow).then(|| {
+                make(
+                    "scene backdrop glow",
+                    "fs_backdrop_glow",
+                    hdr,
+                    Some(screen),
+                    Some(depth),
+                )
+            }),
+        };
+        self.pipelines.push((flags, pipelines));
     }
 
-    /// The pipeline [`Self::pipeline`] built for these flags.
-    pub(crate) fn cached(&self, flags: OutputFlags) -> &wgpu::RenderPipeline {
+    /// The pipelines [`Self::pipeline`] built for these flags.
+    pub(crate) fn cached(&self, flags: OutputFlags) -> &OutputPipelines {
         &self
             .pipelines
             .iter()
@@ -260,8 +341,10 @@ mod tests {
     }
 
     #[test]
-    fn only_a_gradient_or_a_ground_needs_the_scene_output() {
+    fn a_gradient_a_ground_or_an_opaque_background_needs_the_scene_output() {
         let mut options = RenderOptions::default();
+        assert_eq!(OutputFlags::of(&options, true, false), None);
+        options.background = Some([0.2, 0.4, 0.6, 0.5]);
         assert_eq!(OutputFlags::of(&options, true, false), None);
         assert_eq!(
             OutputFlags::of(&options, false, true),
@@ -269,6 +352,17 @@ mod tests {
                 gradient: false,
                 glow: false,
                 ground: true,
+                under: false,
+            })
+        );
+        options.background = Some([0.2, 0.4, 0.6, 1.0]);
+        assert_eq!(
+            OutputFlags::of(&options, true, false),
+            Some(OutputFlags {
+                gradient: false,
+                glow: true,
+                ground: false,
+                under: true,
             })
         );
         options.background_gradient = Some(gradient(180.0));
@@ -278,6 +372,20 @@ mod tests {
                 gradient: true,
                 glow: true,
                 ground: false,
+                under: false,
+            })
+        );
+        options.background_gradient = Some(BackgroundGradient {
+            angle: 180.0,
+            stops: vec![([1.0, 0.5, 0.0, 1.0], 0.0), ([0.0, 0.0, 1.0, 1.0], 1.0)],
+        });
+        assert_eq!(
+            OutputFlags::of(&options, false, true),
+            Some(OutputFlags {
+                gradient: true,
+                glow: false,
+                ground: true,
+                under: true,
             })
         );
     }
