@@ -693,15 +693,14 @@ fn cs_probe(@builtin(global_invocation_id) id: vec3<u32>) {
                 .map(|sample| [sample[0] as f32, sample[1] as f32, sample[2] as f32])
                 .collect();
             let actual = gpu_radiance(&environment, &directions);
+            let name = &block["name"];
+            // A NaN never exceeds the running worst, so a nonfinite sample
+            // fails here, by its index.
+            let nonfinite = actual.iter().position(|value| !value.is_finite());
+            assert_eq!(nonfinite, None, "{name}: first nonfinite sample");
             let mut worst = (0.0f64, 0usize);
             for (index, (sample, value)) in samples.iter().zip(&actual).enumerate() {
                 let error = (f64::from(*value) - sample[3]).abs() / sample[3].abs().max(1.0);
-                // A NaN sample never exceeds the running worst, so it fails here.
-                assert!(
-                    error.is_finite(),
-                    "{}: nonfinite radiance {value} at sample {index}",
-                    block["name"]
-                );
                 if error > worst.0 {
                     worst = (error, index);
                 }
