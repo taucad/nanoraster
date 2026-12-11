@@ -609,15 +609,30 @@ describe('image request serialization', () => {
     });
   });
 
-  it('should serialize the headlamp and a card environment verbatim', () => {
+  it('should serialize the headlamp and an analytic environment verbatim', () => {
     const lighting = {
       headlamp: { intensity: 0, rightOffset: -2, upOffset: 0.5 },
       lights: Array.from({ length: 8 }, () => ({ direction: [0, 1, 0], color: [1, 1, 1] }) as const),
       environment: {
         intensity: 0.5,
+        space: 'view',
+        surround: { zenith: 1.2, horizon: 0.45, nadir: 0.15 },
         cards: [
-          { position: [1, 1, 1], size: [1.2, 1.2], intensity: 64 },
-          { position: [0, 3, 0], size: [3, 3], intensity: 0.25, rotation: [Math.PI / 2, 0, 0] },
+          {
+            direction: [0.47, 0.574, 0.671],
+            size: [20, 24],
+            radiance: 30,
+            roundness: 0.2,
+            featherDegrees: 1.5,
+          },
+          {
+            direction: [0, 1, 0],
+            size: [0.1, 170],
+            radiance: 4096,
+            roundness: 1,
+            featherDegrees: 45,
+            rollDegrees: -30,
+          },
         ],
       },
     } as const;
@@ -629,14 +644,23 @@ describe('image request serialization', () => {
       ],
     ).toEqual({ headlamp: {}, environment: { cards: [] } });
     expect(parse(toImageRequestJson({ format: 'png', lighting: {} }))['lighting']).toEqual({});
-    expect(
-      parse(toImageRequestJson({ format: 'png', lighting: { environment: { intensity: 2 } } }))['lighting'],
-    ).toEqual({ environment: { intensity: 2 } });
+    for (const environment of [
+      'room',
+      'studio',
+      { preset: 'room', intensity: 2 },
+      { preset: 'studio', space: 'view' },
+      { surround: { zenith: 1, horizon: 0, nadir: 0 } },
+    ] as const) {
+      expect(parse(toImageRequestJson({ format: 'png', lighting: { environment } }))['lighting']).toEqual({
+        environment,
+      });
+    }
   });
 
   it('should reject invalid lighting with a precise path', () => {
     const light = { direction: [0, 1, 0], color: [1, 1, 1] } as const;
-    const card = { position: [1, 1, 1], size: [1.2, 1.2], intensity: 64 } as const;
+    const card = { direction: [1, 1, 1], size: [20, 24], radiance: 30 } as const;
+    const surround = { zenith: 1, horizon: 0.5, nadir: 0.1 } as const;
     const invalid: readonly (readonly [unknown, string])[] = [
       ['sunset', 'lighting must be studio or a rig object'],
       [42, 'lighting must be studio or a rig object'],
@@ -682,7 +706,7 @@ describe('image request serialization', () => {
       [{ lights: [], exposure: 0 }, 'lighting.exposure must be between 0.01 and 16'],
       [
         { lights: [], environment: 'sunset' },
-        'lighting.environment must be studio, none or an environment object',
+        'lighting.environment must be studio, room, none or an environment object',
       ],
       [
         { headlamp: {}, lights: Array.from({ length: 8 }, () => light) },
@@ -694,7 +718,36 @@ describe('image request serialization', () => {
       [{ headlamp: { rightOffset: 65 } }, 'lighting.headlamp.rightOffset must be between -64 and 64'],
       [{ headlamp: { upOffset: Number.NaN } }, 'lighting.headlamp.upOffset must be a finite number'],
       [{ environment: { glow: 1 } }, 'lighting.environment contains unknown property "glow"'],
-      [{ environment: { intensity: 17 } }, 'lighting.environment.intensity must be between 0 and 16'],
+      [
+        { environment: { preset: 'room', intensity: 17 } },
+        'lighting.environment.intensity must be between 0 and 16',
+      ],
+      // An object without content no longer means the room by omission.
+      [{ environment: { intensity: 1 } }, 'lighting.environment must state its content'],
+      [{ environment: {} }, 'lighting.environment must state its content'],
+      [{ environment: { preset: 'sunset' } }, 'lighting.environment.preset must be studio or room'],
+      [
+        { environment: { preset: 'room', cards: [] } },
+        'lighting.environment.preset cannot be combined with surround or cards',
+      ],
+      [
+        { environment: { preset: 'room', surround } },
+        'lighting.environment.preset cannot be combined with surround or cards',
+      ],
+      [{ environment: { preset: 'room', space: 'world' } }, 'lighting.environment.space must be view'],
+      [{ environment: { surround: 1 } }, 'lighting.environment.surround must be an object'],
+      [
+        { environment: { surround: { ...surround, sky: 1 } } },
+        'lighting.environment.surround contains unknown property "sky"',
+      ],
+      [
+        { environment: { surround: { zenith: 1, horizon: 1 } } },
+        'lighting.environment.surround.nadir must be a finite number',
+      ],
+      [
+        { environment: { surround: { ...surround, zenith: 4097 } } },
+        'lighting.environment.surround.zenith must be between 0 and 4096',
+      ],
       [{ environment: { cards: {} } }, 'lighting.environment.cards must be an array'],
       [
         { environment: { cards: Array.from({ length: 17 }, () => card) } },
@@ -706,28 +759,44 @@ describe('image request serialization', () => {
         'lighting.environment.cards[0] contains unknown property "form"',
       ],
       [
-        { environment: { cards: [card, { ...card, position: [0, 0, 65] }] } },
-        'lighting.environment.cards[1].position must contain three numbers between -64 and 64',
+        { environment: { cards: [{ position: [1, 1, 1], size: [1, 1], intensity: 1 }] } },
+        'lighting.environment.cards[0] contains unknown property "position"',
       ],
       [
-        { environment: { cards: [{ ...card, position: [0, 0, 0] }] } },
-        'lighting.environment.cards[0].position must not be the scene center',
+        { environment: { cards: [card, { ...card, direction: [0, 0] }] } },
+        'lighting.environment.cards[1].direction must contain three finite numbers',
       ],
       [
-        { environment: { cards: [{ ...card, size: [1, 0] }] } },
-        'lighting.environment.cards[0].size must contain two numbers above 0 and at most 64',
+        { environment: { cards: [{ ...card, direction: [0, 0, 0] }] } },
+        'lighting.environment.cards[0].direction must not be zero length',
       ],
       [
-        { environment: { cards: [{ ...card, size: [1] }] } },
-        'lighting.environment.cards[0].size must contain two numbers above 0 and at most 64',
+        { environment: { cards: [{ ...card, size: [20, 0.05] }] } },
+        'lighting.environment.cards[0].size must contain two numbers between 0.1 and 170 degrees',
       ],
       [
-        { environment: { cards: [{ ...card, intensity: 4097 }] } },
-        'lighting.environment.cards[0].intensity must be between 0 and 4096',
+        { environment: { cards: [{ ...card, size: [171, 20] }] } },
+        'lighting.environment.cards[0].size must contain two numbers between 0.1 and 170 degrees',
       ],
       [
-        { environment: { cards: [{ ...card, rotation: [0, 'x', 0] }] } },
-        'lighting.environment.cards[0].rotation must contain three finite numbers',
+        { environment: { cards: [{ ...card, size: [20] }] } },
+        'lighting.environment.cards[0].size must contain two numbers between 0.1 and 170 degrees',
+      ],
+      [
+        { environment: { cards: [{ ...card, radiance: 4097 }] } },
+        'lighting.environment.cards[0].radiance must be between 0 and 4096',
+      ],
+      [
+        { environment: { cards: [{ ...card, roundness: 1.5 }] } },
+        'lighting.environment.cards[0].roundness must be between 0 and 1',
+      ],
+      [
+        { environment: { cards: [{ ...card, featherDegrees: 46 }] } },
+        'lighting.environment.cards[0].featherDegrees must be between 0 and 45',
+      ],
+      [
+        { environment: { cards: [{ ...card, rollDegrees: Number.POSITIVE_INFINITY }] } },
+        'lighting.environment.cards[0].rollDegrees must be a finite number',
       ],
       [{ lights: [], space: 'screen' }, 'lighting.space must be view or world'],
     ];

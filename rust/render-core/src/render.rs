@@ -417,8 +417,8 @@ struct DeviceState {
     dfg_map: wgpu::TextureView,
     lighting_sampler: wgpu::Sampler,
     room_frame: wgpu::BindGroup,
-    /// Last prefiltered card environment, kept while its cards repeat.
-    card_frame: Option<(Vec<crate::LightCard>, wgpu::BindGroup)>,
+    /// Last prefiltered analytic environment, kept while it repeats.
+    analytic_frame: Option<(crate::AnalyticEnvironment, wgpu::BindGroup)>,
     prim_layout: wgpu::BindGroupLayout,
     scene_layout: wgpu::BindGroupLayout,
     scene_sampler: wgpu::Sampler,
@@ -1602,19 +1602,20 @@ fn frame_group(
 }
 
 impl DeviceState {
-    /// Bind the environment this view's rig lights with, prefiltering a card
-    /// environment the first time its cards appear.
+    /// Bind the environment this view's rig lights with, prefiltering an
+    /// analytic environment the first time it appears.
     fn select_environment(&mut self, lighting: &crate::ResolvedLighting) {
-        let crate::EnvironmentSource::Cards(cards) = &lighting.environment_source else {
+        let crate::EnvironmentSource::Analytic(analytic) = &lighting.environment_source else {
             self.frame_bind_group = self.room_frame.clone();
             return;
         };
         if self
-            .card_frame
+            .analytic_frame
             .as_ref()
-            .is_none_or(|(kept, _)| kept != cards)
+            .is_none_or(|(kept, _)| kept != analytic)
         {
-            let environment = crate::lighting::card_environment(&self.device, &self.queue, cards);
+            let environment =
+                crate::lighting::analytic_environment(&self.device, &self.queue, analytic);
             let group = frame_group(
                 &self.device,
                 &self.frame_layout,
@@ -1623,12 +1624,12 @@ impl DeviceState {
                 &self.dfg_map,
                 &self.lighting_sampler,
             );
-            self.card_frame = Some((cards.clone(), group));
+            self.analytic_frame = Some((analytic.clone(), group));
         }
         self.frame_bind_group = self
-            .card_frame
+            .analytic_frame
             .as_ref()
-            .expect("card environment kept")
+            .expect("analytic environment kept")
             .1
             .clone();
     }
@@ -1965,7 +1966,7 @@ impl DeviceState {
             dfg_map,
             lighting_sampler,
             room_frame,
-            card_frame: None,
+            analytic_frame: None,
             prim_layout,
             scene_layout,
             scene_sampler,
@@ -5030,7 +5031,7 @@ mod tests {
     }
 
     #[test]
-    fn light_cards_prefilter_an_environment_that_lights_from_their_side() {
+    fn analytic_environments_prefilter_and_light_from_their_side() {
         let mut renderer =
             pollster::block_on(Renderer::new(wgpu::PowerPreference::HighPerformance)).expect("GPU");
         let matte = || {
@@ -5049,13 +5050,18 @@ mod tests {
             options.lighting.environment_intensity = intensity;
             options
         };
-        // One broad card overhead, in view space, facing down by default.
-        let overhead = crate::EnvironmentSource::Cards(vec![crate::LightCard {
-            position: [0.0, 3.0, 0.0],
-            size: [6.0, 6.0],
-            intensity: 4.0,
-            rotation: None,
-        }]);
+        // One broad card straight overhead, in view space.
+        let overhead = crate::EnvironmentSource::Analytic(crate::AnalyticEnvironment {
+            surround: crate::EnvironmentSurround::default(),
+            cards: vec![crate::EnvironmentCard {
+                direction: [0.0, 1.0, 0.0],
+                size: [90.0, 90.0],
+                radiance: 4.0,
+                roundness: 0.0,
+                feather_degrees: 0.0,
+                roll_degrees: 0.0,
+            }],
+        });
         let luminance = |image: &Rendered, x: u32, y: u32| {
             let index = ((y * image.width + x) * 4) as usize;
             image.rgba[index..index + 3]
@@ -5084,11 +5090,40 @@ mod tests {
         let brighter = render_test_scene(&mut renderer, matte(), environment_only(overhead, 2.0));
         assert!(luminance(&brighter, 48, 18) > top);
 
-        // No cards is a black environment: the same pixels as none at all.
+        // A surround alone grades by elevation: a bright zenith over a black
+        // nadir lights the top, the reverse lights the bottom.
+        let graded = |zenith, nadir| {
+            crate::EnvironmentSource::Analytic(crate::AnalyticEnvironment {
+                surround: crate::EnvironmentSurround {
+                    zenith,
+                    horizon: 0.0,
+                    nadir,
+                },
+                cards: Vec::new(),
+            })
+        };
+        let sky = render_test_scene(
+            &mut renderer,
+            matte(),
+            environment_only(graded(2.0, 0.0), 1.0),
+        );
+        let floor = render_test_scene(
+            &mut renderer,
+            matte(),
+            environment_only(graded(0.0, 2.0), 1.0),
+        );
+        assert!(luminance(&sky, 48, 18) > luminance(&sky, 48, 78) + 120);
+        assert!(luminance(&floor, 48, 78) > luminance(&floor, 48, 18) + 120);
+
+        // No cards and no surround is a black environment: the same pixels as
+        // none at all.
         let black = render_test_scene(
             &mut renderer,
             matte(),
-            environment_only(crate::EnvironmentSource::Cards(Vec::new()), 1.0),
+            environment_only(
+                crate::EnvironmentSource::Analytic(crate::AnalyticEnvironment::default()),
+                1.0,
+            ),
         );
         let mut off = environment_only(crate::EnvironmentSource::Room, 1.0);
         off.lighting.environment = false;
@@ -5105,6 +5140,102 @@ mod tests {
         assert_eq!(
             render_test_scene(&mut renderer, matte(), room).rgba,
             first.rgba
+        );
+        renderer.take_uncaptured().expect("no uncaptured GPU error");
+    }
+
+    /// The Tau viewer's softbox studio (tau#3616 final values).
+    fn softbox() -> crate::EnvironmentSource {
+        let card = |direction, size, radiance, roundness, feather_degrees| crate::EnvironmentCard {
+            direction,
+            size,
+            radiance,
+            roundness,
+            feather_degrees,
+            roll_degrees: 0.0,
+        };
+        crate::EnvironmentSource::Analytic(crate::AnalyticEnvironment {
+            surround: crate::EnvironmentSurround {
+                zenith: 1.2,
+                horizon: 0.45,
+                nadir: 0.15,
+            },
+            cards: vec![
+                card([0.47, 0.574, 0.671], [20.0, 24.0], 30.0, 0.2, 1.5),
+                card([-0.824, 0.309, 0.476], [4.0, 40.0], 24.0, 1.0, 1.0),
+                card([0.925, 0.342, -0.163], [20.0, 30.0], 6.0, 0.2, 2.0),
+                card([0.0, 0.966, 0.259], [40.0, 30.0], 2.5, 0.2, 4.0),
+                card([-0.47, 0.342, -0.814], [3.0, 36.0], 10.0, 1.0, 1.0),
+                card([0.47, 0.342, -0.814], [3.0, 36.0], 10.0, 1.0, 1.0),
+            ],
+        })
+    }
+
+    #[test]
+    fn the_softbox_studio_reflects_its_key_and_renders_deterministically() {
+        let mut renderer =
+            pollster::block_on(Renderer::new(wgpu::PowerPreference::HighPerformance)).expect("GPU");
+        let sphere = |metallic, roughness| {
+            physical_sphere(Material {
+                base_color: [1.0, 1.0, 1.0, 1.0],
+                metallic,
+                roughness,
+                ..Material::default()
+            })
+        };
+        let studio = || {
+            let mut options = physical_options();
+            options.lighting.headlamp = None;
+            options.lighting.ambient = 0.0;
+            options.lighting.environment_source = softbox();
+            options.background = Some([0.0, 0.0, 0.0, 1.0]);
+            options
+        };
+        let peak = |image: &Rendered| {
+            let (mut best, mut at) = (0u32, (0u32, 0u32));
+            for y in 0..image.height {
+                for x in 0..image.width {
+                    let index = ((y * image.width + x) * 4) as usize;
+                    let sum = image.rgba[index..index + 3]
+                        .iter()
+                        .map(|&c| u32::from(c))
+                        .sum();
+                    if sum > best {
+                        (best, at) = (sum, (x, y));
+                    }
+                }
+            }
+            (best, at)
+        };
+        let mirror = render_test_scene(&mut renderer, sphere(1.0, 0.0), studio());
+        let rough = render_test_scene(&mut renderer, sphere(1.0, 0.6), studio());
+        let (mirror_peak, (x, y)) = peak(&mirror);
+        // The key card sits up and to the right of the view axis, so a mirror
+        // sphere shows its brightest highlight in the upper right quadrant.
+        let (cx, cy) = (mirror.width / 2, mirror.height / 2);
+        assert!(x > cx && y < cy, "key highlight at {x},{y}");
+        assert!(mirror_peak >= 3 * 250, "key card saturates: {mirror_peak}");
+        // Roughness spreads the cards: the rough sphere's peak is dimmer and
+        // its pixels differ from the mirror's.
+        assert!(peak(&rough).0 < mirror_peak);
+        assert_ne!(mirror.rgba, rough.rgba);
+        // The studio differs from the room, and repeats byte for byte on a
+        // fresh renderer.
+        let mut room = studio();
+        room.lighting.environment_source = crate::EnvironmentSource::Room;
+        assert_ne!(
+            render_test_scene(&mut renderer, sphere(1.0, 0.0), room).rgba,
+            mirror.rgba
+        );
+        let mut fresh =
+            pollster::block_on(Renderer::new(wgpu::PowerPreference::HighPerformance)).expect("GPU");
+        assert_eq!(
+            render_test_scene(&mut fresh, sphere(1.0, 0.0), studio()).rgba,
+            mirror.rgba
+        );
+        assert_eq!(
+            render_test_scene(&mut fresh, sphere(1.0, 0.6), studio()).rgba,
+            rough.rgba
         );
         renderer.take_uncaptured().expect("no uncaptured GPU error");
     }

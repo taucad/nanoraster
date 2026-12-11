@@ -2,10 +2,10 @@
 
 use crate::encode::ImageFormat;
 use crate::{
-    AmbientOcclusion, CameraProjection, ClipPlanes, EnvironmentSource, Headlamp, LightCard,
-    LightingSpace, MAX_LIGHT_CARDS, MAX_LIGHTS, MAX_SECTION_PLANES, PrimitiveRef, RenderCamera,
-    RenderError, RenderOptions, ResolvedLight, ResolvedLighting, SectionPlane, Sections,
-    ToneMapping,
+    AmbientOcclusion, AnalyticEnvironment, CameraProjection, ClipPlanes, EnvironmentCard,
+    EnvironmentSource, EnvironmentSurround, Headlamp, LightingSpace, MAX_ENVIRONMENT_CARDS,
+    MAX_LIGHTS, MAX_SECTION_PLANES, PrimitiveRef, RenderCamera, RenderError, RenderOptions,
+    ResolvedLight, ResolvedLighting, SectionPlane, Sections, ToneMapping,
 };
 use serde::{Deserialize, Deserializer, de, de::DeserializeOwned};
 use std::collections::HashSet;
@@ -17,10 +17,16 @@ const MAX_LIGHT_COLOR: f32 = 32.0;
 const MAX_AMBIENT: f32 = 4.0;
 const EXPOSURE_RANGE: std::ops::RangeInclusive<f32> = 0.01..=16.0;
 const MAX_ENVIRONMENT_INTENSITY: f32 = 16.0;
-/// Headlamp offsets and card positions and sizes, in scene radii.
+/// Headlamp offsets, in scene radii.
 const MAX_RIG_EXTENT: f32 = 64.0;
-/// Card radiance; the viewer's key card is 64.
-const MAX_CARD_INTENSITY: f32 = 4_096.0;
+/// Card and surround radiance; the viewer's softbox key card is 30.
+const RADIANCE_RANGE: std::ops::RangeInclusive<f32> = 0.0..=4_096.0;
+/// Card width and height in degrees; `tan(size / 2)` diverges at 180.
+const CARD_SIZE_RANGE: std::ops::RangeInclusive<f32> = 0.1..=170.0;
+/// Card feather in degrees on the card's tangent plane.
+const CARD_FEATHER_RANGE: std::ops::RangeInclusive<f32> = 0.0..=45.0;
+/// Card corner radius as a fraction of the smaller half extent.
+const CARD_ROUNDNESS_RANGE: std::ops::RangeInclusive<f32> = 0.0..=1.0;
 const FIELD_OF_VIEW_RANGE: std::ops::RangeInclusive<f32> = 1.0..=179.0;
 const ZOOM_RANGE: std::ops::RangeInclusive<f32> = 0.01..=100.0;
 const LINE_WIDTH_RANGE: std::ops::RangeInclusive<f32> = 0.25..=16.0;
@@ -99,25 +105,40 @@ pub struct HeadlampRequest {
     up_offset: Option<f32>,
 }
 
-/// Wire shape for one rectangular light card.
+/// Wire shape for one analytic environment card.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct LightCardRequest {
-    position: [f32; 3],
+pub struct EnvironmentCardRequest {
+    direction: [f32; 3],
     size: [f32; 2],
-    intensity: f32,
-    rotation: Option<[f32; 3]>,
+    radiance: f32,
+    roundness: Option<f32>,
+    feather_degrees: Option<f32>,
+    roll_degrees: Option<f32>,
 }
 
-/// Wire shape for an environment object.
+/// Wire shape for an analytic environment's surround.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EnvironmentSurroundRequest {
+    zenith: f32,
+    horizon: f32,
+    nadir: f32,
+}
+
+/// Wire shape for an environment object: a preset, or an analytic
+/// environment of a surround and cards.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct EnvironmentObjectRequest {
-    cards: Option<Vec<LightCardRequest>>,
+    preset: Option<String>,
+    surround: Option<EnvironmentSurroundRequest>,
+    cards: Option<Vec<EnvironmentCardRequest>>,
     intensity: Option<f32>,
+    space: Option<String>,
 }
 
-/// `"studio"`, `"none"`, or an environment object.
+/// `"studio"`, `"room"`, `"none"`, or an environment object.
 #[derive(Debug)]
 pub enum EnvironmentRequest {
     Named(String),
@@ -1263,28 +1284,25 @@ fn resolve_lighting(
     }
     let (environment, environment_source, environment_intensity) = match rig.environment.as_ref() {
         None => (true, EnvironmentSource::Room, studio.environment_intensity),
-        Some(EnvironmentRequest::Named(name)) if name == "studio" => {
-            (true, EnvironmentSource::Room, studio.environment_intensity)
-        }
-        Some(EnvironmentRequest::Named(name)) if name == "none" => {
-            (false, EnvironmentSource::Room, studio.environment_intensity)
-        }
-        Some(EnvironmentRequest::Named(other)) => {
-            return Err(RenderError::Parse(format!(
-                "lighting.environment {other:?} not studio/none"
-            )));
-        }
+        Some(EnvironmentRequest::Named(name)) => match name.as_str() {
+            // `'studio'` is the Tau viewer's default environment, which is
+            // still the room until the viewer flips to its softbox studio.
+            "studio" | "room" => (true, EnvironmentSource::Room, studio.environment_intensity),
+            "none" => (false, EnvironmentSource::Room, studio.environment_intensity),
+            other => {
+                return Err(RenderError::Parse(format!(
+                    "lighting.environment {other:?} not studio/room/none"
+                )));
+            }
+        },
         Some(EnvironmentRequest::Object(object)) => {
+            let source = resolve_environment_object(object)?;
             let intensity = object.intensity.unwrap_or(studio.environment_intensity);
             if !intensity.is_finite() || !(0.0..=MAX_ENVIRONMENT_INTENSITY).contains(&intensity) {
                 return Err(RenderError::Parse(format!(
                     "lighting.environment.intensity {intensity} outside 0..={MAX_ENVIRONMENT_INTENSITY}"
                 )));
             }
-            let source = match object.cards.as_deref() {
-                None => EnvironmentSource::Room,
-                Some(cards) => EnvironmentSource::Cards(resolve_cards(cards)?),
-            };
             (true, source, intensity)
         }
     };
@@ -1339,10 +1357,90 @@ fn resolve_headlamp(request: &HeadlampRequest) -> Result<Option<Headlamp>, Rende
     }))
 }
 
-fn resolve_cards(requested: &[LightCardRequest]) -> Result<Vec<LightCard>, RenderError> {
-    if requested.len() > MAX_LIGHT_CARDS {
+/// An environment object names its content: a preset, or a surround and
+/// cards. An object with neither used to mean the room by omission.
+fn resolve_environment_object(
+    object: &EnvironmentObjectRequest,
+) -> Result<EnvironmentSource, RenderError> {
+    match object.space.as_deref() {
+        None | Some("view") => {}
+        Some(other) => {
+            return Err(RenderError::Parse(format!(
+                "lighting.environment.space {other:?} not view"
+            )));
+        }
+    }
+    if let Some(preset) = object.preset.as_deref() {
+        if object.surround.is_some() || object.cards.is_some() {
+            return Err(RenderError::Parse(
+                "lighting.environment.preset cannot be combined with surround or cards".into(),
+            ));
+        }
+        return match preset {
+            "studio" | "room" => Ok(EnvironmentSource::Room),
+            other => Err(RenderError::Parse(format!(
+                "lighting.environment.preset {other:?} not studio/room"
+            ))),
+        };
+    }
+    if object.surround.is_none() && object.cards.is_none() {
+        return Err(RenderError::Parse(
+            "lighting.environment must state its content: preset, surround or cards".into(),
+        ));
+    }
+    let surround = match &object.surround {
+        None => EnvironmentSurround::default(),
+        Some(surround) => {
+            for (value, name) in [
+                (surround.zenith, "zenith"),
+                (surround.horizon, "horizon"),
+                (surround.nadir, "nadir"),
+            ] {
+                check_range(
+                    value,
+                    &format!("lighting.environment.surround.{name}"),
+                    &RADIANCE_RANGE,
+                )?;
+            }
+            EnvironmentSurround {
+                zenith: surround.zenith,
+                horizon: surround.horizon,
+                nadir: surround.nadir,
+            }
+        }
+    };
+    let cards = match object.cards.as_deref() {
+        None => Vec::new(),
+        Some(cards) => resolve_environment_cards(cards)?,
+    };
+    Ok(EnvironmentSource::Analytic(AnalyticEnvironment {
+        surround,
+        cards,
+    }))
+}
+
+fn check_range(
+    value: f32,
+    name: &str,
+    range: &std::ops::RangeInclusive<f32>,
+) -> Result<(), RenderError> {
+    if range.contains(&value) {
+        Ok(())
+    } else {
+        Err(RenderError::Parse(format!(
+            "{name} {value} outside {}..={}",
+            range.start(),
+            range.end()
+        )))
+    }
+}
+
+fn resolve_environment_cards(
+    requested: &[EnvironmentCardRequest],
+) -> Result<Vec<EnvironmentCard>, RenderError> {
+    if requested.len() > MAX_ENVIRONMENT_CARDS {
         return Err(RenderError::Parse(format!(
-            "lighting.environment.cards: at most {MAX_LIGHT_CARDS} cards, received {}",
+            "lighting.environment.cards: at most {MAX_ENVIRONMENT_CARDS} cards, received {}",
             requested.len()
         )));
     }
@@ -1350,50 +1448,51 @@ fn resolve_cards(requested: &[LightCardRequest]) -> Result<Vec<LightCard>, Rende
         .iter()
         .enumerate()
         .map(|(index, card)| {
+            // A JSON number beyond f32 parses to infinity, so finiteness is
+            // checked where no range does it.
             let name = format!("lighting.environment.cards[{index}]");
-            if card
-                .position
-                .iter()
-                .any(|axis| !axis.is_finite() || axis.abs() > MAX_RIG_EXTENT)
-            {
+            if card.direction.iter().any(|axis| !axis.is_finite()) {
                 return Err(RenderError::Parse(format!(
-                    "{name}.position axes outside -{MAX_RIG_EXTENT}..={MAX_RIG_EXTENT}"
+                    "{name}.direction must be finite"
                 )));
             }
-            if glam::Vec3::from(card.position).length() < MIN_DIRECTION_LENGTH {
+            let length = card.direction[0]
+                .hypot(card.direction[1])
+                .hypot(card.direction[2]);
+            if length < MIN_DIRECTION_LENGTH {
                 return Err(RenderError::Parse(format!(
-                    "{name}.position must be away from the centre"
+                    "{name}.direction must be non-zero"
                 )));
             }
-            if card
-                .size
-                .iter()
-                .any(|side| !side.is_finite() || *side <= 0.0 || *side > MAX_RIG_EXTENT)
-            {
+            for (side, axis) in card.size.iter().zip(["width", "height"]) {
+                check_range(*side, &format!("{name}.size {axis}"), &CARD_SIZE_RANGE)?;
+            }
+            check_range(card.radiance, &format!("{name}.radiance"), &RADIANCE_RANGE)?;
+            let roundness = card.roundness.unwrap_or(0.0);
+            check_range(
+                roundness,
+                &format!("{name}.roundness"),
+                &CARD_ROUNDNESS_RANGE,
+            )?;
+            let feather_degrees = card.feather_degrees.unwrap_or(0.0);
+            check_range(
+                feather_degrees,
+                &format!("{name}.featherDegrees"),
+                &CARD_FEATHER_RANGE,
+            )?;
+            let roll_degrees = card.roll_degrees.unwrap_or(0.0);
+            if !roll_degrees.is_finite() {
                 return Err(RenderError::Parse(format!(
-                    "{name}.size sides outside (0, {MAX_RIG_EXTENT}]"
+                    "{name}.rollDegrees must be finite"
                 )));
             }
-            if !card.intensity.is_finite() || !(0.0..=MAX_CARD_INTENSITY).contains(&card.intensity)
-            {
-                return Err(RenderError::Parse(format!(
-                    "{name}.intensity {} outside 0..={MAX_CARD_INTENSITY}",
-                    card.intensity
-                )));
-            }
-            if card
-                .rotation
-                .is_some_and(|rotation| rotation.iter().any(|angle| !angle.is_finite()))
-            {
-                return Err(RenderError::Parse(format!(
-                    "{name}.rotation must be finite"
-                )));
-            }
-            Ok(LightCard {
-                position: card.position,
+            Ok(EnvironmentCard {
+                direction: card.direction,
                 size: card.size,
-                intensity: card.intensity,
-                rotation: card.rotation,
+                radiance: card.radiance,
+                roundness,
+                feather_degrees,
+                roll_degrees,
             })
         })
         .collect()
@@ -2426,7 +2525,7 @@ mod tests {
         let studio = ResolvedLighting::studio();
         let explicit = format!(
             r#"{{"lighting":{{"lights":[],"headlamp":{{"intensity":1.5,"rightOffset":2,"upOffset":2}},
-            "ambient":{},"environment":{{"intensity":1}},"space":"view","exposure":1}}}}"#,
+            "ambient":{},"environment":{{"preset":"room","intensity":1,"space":"view"}},"space":"view","exposure":1}}}}"#,
             studio.ambient
         );
         for json in [
@@ -2434,6 +2533,8 @@ mod tests {
             r#"{"lighting":"studio"}"#,
             r#"{"lighting":{}}"#,
             r#"{"lighting":{"environment":"studio"}}"#,
+            r#"{"lighting":{"environment":"room"}}"#,
+            r#"{"lighting":{"environment":{"preset":"studio"}}}"#,
             &explicit,
         ] {
             assert_eq!(lighting_of(json).expect("resolve"), studio, "{json}");
@@ -2505,7 +2606,7 @@ mod tests {
     }
 
     #[test]
-    fn resolves_the_headlamp_and_light_cards() {
+    fn resolves_the_headlamp_and_analytic_environments() {
         let viewer = Headlamp::VIEWER;
         // Omitted headlamp fields keep the viewer's; zero intensity is off.
         let rig = lighting_of(r#"{"lighting":{"headlamp":{"upOffset":-1}}}"#).expect("resolve");
@@ -2527,49 +2628,81 @@ mod tests {
         assert_eq!(both.headlamp.expect("on").intensity, 3.0);
         assert_eq!(both.lights.len(), 1);
 
-        let cards = lighting_of(
-            r#"{"lighting":{"environment":{"intensity":0.5,"cards":[
-                {"position":[1,1,1],"size":[1.2,1.2],"intensity":64},
-                {"position":[0,3,0],"size":[3,2],"intensity":0.25,"rotation":[1.5,0,0]}
+        let analytic = lighting_of(
+            r#"{"lighting":{"environment":{"intensity":0.5,"space":"view",
+                "surround":{"zenith":1.2,"horizon":0.45,"nadir":0.15},"cards":[
+                {"direction":[0.47,0.574,0.671],"size":[20,24],"radiance":30,"roundness":0.2,"featherDegrees":1.5},
+                {"direction":[0,2,0],"size":[0.1,170],"radiance":4096,"roundness":1,"featherDegrees":45,"rollDegrees":-30}
             ]}}}"#,
         )
         .expect("resolve");
-        assert!(cards.environment);
-        assert_eq!(cards.environment_intensity, 0.5);
+        assert!(analytic.environment);
+        assert_eq!(analytic.environment_intensity, 0.5);
         assert_eq!(
-            cards.environment_source,
-            EnvironmentSource::Cards(vec![
-                LightCard {
-                    position: [1.0; 3],
-                    size: [1.2, 1.2],
-                    intensity: 64.0,
-                    rotation: None,
+            analytic.environment_source,
+            EnvironmentSource::Analytic(AnalyticEnvironment {
+                surround: EnvironmentSurround {
+                    zenith: 1.2,
+                    horizon: 0.45,
+                    nadir: 0.15,
                 },
-                LightCard {
-                    position: [0.0, 3.0, 0.0],
-                    size: [3.0, 2.0],
-                    intensity: 0.25,
-                    rotation: Some([1.5, 0.0, 0.0]),
-                },
-            ])
+                cards: vec![
+                    EnvironmentCard {
+                        direction: [0.47, 0.574, 0.671],
+                        size: [20.0, 24.0],
+                        radiance: 30.0,
+                        roundness: 0.2,
+                        feather_degrees: 1.5,
+                        roll_degrees: 0.0,
+                    },
+                    EnvironmentCard {
+                        direction: [0.0, 2.0, 0.0],
+                        size: [0.1, 170.0],
+                        radiance: 4096.0,
+                        roundness: 1.0,
+                        feather_degrees: 45.0,
+                        roll_degrees: -30.0,
+                    },
+                ],
+            })
         );
-        // An empty card list is a black environment, not the room.
+        // Either half alone is content: an omitted surround is black, and an
+        // empty card list over no surround is a black environment, not the room.
         assert_eq!(
             lighting_of(r#"{"lighting":{"environment":{"cards":[]}}}"#)
                 .expect("resolve")
                 .environment_source,
-            EnvironmentSource::Cards(Vec::new())
+            EnvironmentSource::Analytic(AnalyticEnvironment::default())
         );
-        let card = r#"{"position":[0,0,2],"size":[1,1],"intensity":1}"#;
+        assert_eq!(
+            lighting_of(
+                r#"{"lighting":{"environment":{"surround":{"zenith":1,"horizon":0,"nadir":0}}}}"#
+            )
+            .expect("resolve")
+            .environment_source,
+            EnvironmentSource::Analytic(AnalyticEnvironment {
+                surround: EnvironmentSurround {
+                    zenith: 1.0,
+                    ..EnvironmentSurround::default()
+                },
+                cards: Vec::new(),
+            })
+        );
+        // A preset at an intensity keeps the room.
+        let room = lighting_of(r#"{"lighting":{"environment":{"preset":"room","intensity":0.3}}}"#)
+            .expect("resolve");
+        assert_eq!(room.environment_source, EnvironmentSource::Room);
+        assert_eq!(room.environment_intensity, 0.3);
+        let card = r#"{"direction":[0,0,1],"size":[1,1],"radiance":1}"#;
         let full = format!(
             r#"{{"lighting":{{"environment":{{"cards":[{}]}}}}}}"#,
-            [card; MAX_LIGHT_CARDS].join(",")
+            [card; MAX_ENVIRONMENT_CARDS].join(",")
         );
         assert!(lighting_of(&full).is_ok());
         assert_eq!(
             lighting_of(&format!(
                 r#"{{"lighting":{{"environment":{{"cards":[{}]}}}}}}"#,
-                [card; MAX_LIGHT_CARDS + 1].join(",")
+                [card; MAX_ENVIRONMENT_CARDS + 1].join(",")
             ))
             .unwrap_err()
             .to_string(),
@@ -2615,7 +2748,7 @@ mod tests {
             ),
             (
                 r#"{"lighting":{"lights":[],"environment":"hdr"}}"#,
-                "parse: lighting.environment \"hdr\" not studio/none",
+                "parse: lighting.environment \"hdr\" not studio/room/none",
             ),
             (
                 r#"{"lighting":{"lights":[],"space":"object"}}"#,
@@ -2634,28 +2767,69 @@ mod tests {
                 "parse: lighting.headlamp.upOffset inf outside -64..=64",
             ),
             (
-                r#"{"lighting":{"environment":{"intensity":17}}}"#,
+                r#"{"lighting":{"environment":{"preset":"room","intensity":17}}}"#,
                 "parse: lighting.environment.intensity 17 outside 0..=16",
             ),
             (
-                r#"{"lighting":{"environment":{"cards":[{"position":[0,0,65],"size":[1,1],"intensity":1}]}}}"#,
-                "parse: lighting.environment.cards[0].position axes outside -64..=64",
+                // Today's content-free object used to mean the room.
+                r#"{"lighting":{"environment":{"intensity":1}}}"#,
+                "parse: lighting.environment must state its content: preset, surround or cards",
             ),
             (
-                r#"{"lighting":{"environment":{"cards":[{"position":[0,0,0],"size":[1,1],"intensity":1}]}}}"#,
-                "parse: lighting.environment.cards[0].position must be away from the centre",
+                r#"{"lighting":{"environment":{}}}"#,
+                "parse: lighting.environment must state its content: preset, surround or cards",
             ),
             (
-                r#"{"lighting":{"environment":{"cards":[{"position":[0,0,1],"size":[0,1],"intensity":1}]}}}"#,
-                "parse: lighting.environment.cards[0].size sides outside (0, 64]",
+                r#"{"lighting":{"environment":{"preset":"room","cards":[]}}}"#,
+                "parse: lighting.environment.preset cannot be combined with surround or cards",
             ),
             (
-                r#"{"lighting":{"environment":{"cards":[{"position":[0,0,1],"size":[1,1],"intensity":-1}]}}}"#,
-                "parse: lighting.environment.cards[0].intensity -1 outside 0..=4096",
+                r#"{"lighting":{"environment":{"preset":"hdr"}}}"#,
+                "parse: lighting.environment.preset \"hdr\" not studio/room",
             ),
             (
-                r#"{"lighting":{"environment":{"cards":[{"position":[0,0,1],"size":[1,1],"intensity":1,"rotation":[0,1e40,0]}]}}}"#,
-                "parse: lighting.environment.cards[0].rotation must be finite",
+                r#"{"lighting":{"environment":{"preset":"room","space":"world"}}}"#,
+                "parse: lighting.environment.space \"world\" not view",
+            ),
+            (
+                r#"{"lighting":{"environment":{"surround":{"zenith":-1,"horizon":0,"nadir":0}}}}"#,
+                "parse: lighting.environment.surround.zenith -1 outside 0..=4096",
+            ),
+            (
+                r#"{"lighting":{"environment":{"cards":[{"direction":[0,0,0],"size":[1,1],"radiance":1}]}}}"#,
+                "parse: lighting.environment.cards[0].direction must be non-zero",
+            ),
+            (
+                r#"{"lighting":{"environment":{"cards":[{"direction":[0,1e40,0],"size":[1,1],"radiance":1}]}}}"#,
+                "parse: lighting.environment.cards[0].direction must be finite",
+            ),
+            (
+                r#"{"lighting":{"environment":{"cards":[{"direction":[0,0,1],"size":[1,1],"radiance":1,"rollDegrees":-1e40}]}}}"#,
+                "parse: lighting.environment.cards[0].rollDegrees must be finite",
+            ),
+            (
+                r#"{"lighting":{"environment":{"cards":[{"direction":[0,0,1],"size":[1,1],"radiance":1e40}]}}}"#,
+                "parse: lighting.environment.cards[0].radiance inf outside 0..=4096",
+            ),
+            (
+                r#"{"lighting":{"environment":{"cards":[{"direction":[0,0,1],"size":[0.05,1],"radiance":1}]}}}"#,
+                "parse: lighting.environment.cards[0].size width 0.05 outside 0.1..=170",
+            ),
+            (
+                r#"{"lighting":{"environment":{"cards":[{"direction":[0,0,1],"size":[1,171],"radiance":1}]}}}"#,
+                "parse: lighting.environment.cards[0].size height 171 outside 0.1..=170",
+            ),
+            (
+                r#"{"lighting":{"environment":{"cards":[{"direction":[0,0,1],"size":[1,1],"radiance":4097}]}}}"#,
+                "parse: lighting.environment.cards[0].radiance 4097 outside 0..=4096",
+            ),
+            (
+                r#"{"lighting":{"environment":{"cards":[{"direction":[0,0,1],"size":[1,1],"radiance":1,"roundness":1.5}]}}}"#,
+                "parse: lighting.environment.cards[0].roundness 1.5 outside 0..=1",
+            ),
+            (
+                r#"{"lighting":{"environment":{"cards":[{"direction":[0,0,1],"size":[1,1],"radiance":1,"featherDegrees":46}]}}}"#,
+                "parse: lighting.environment.cards[0].featherDegrees 46 outside 0..=45",
             ),
         ];
         for (json, expected) in cases {
@@ -2695,8 +2869,17 @@ mod tests {
                 "unknown field `card`",
             ),
             (
-                r#"{"lighting":{"environment":{"cards":[{"position":[0,0,1],"size":[1,1],"intensity":1,"form":"circle"}]}}}"#,
+                r#"{"lighting":{"environment":{"cards":[{"direction":[0,0,1],"size":[1,1],"radiance":1,"form":"circle"}]}}}"#,
                 "unknown field `form`",
+            ),
+            (
+                // Placed cards are gone: angular cards only.
+                r#"{"lighting":{"environment":{"cards":[{"position":[0,0,1],"size":[1,1],"radiance":1}]}}}"#,
+                "unknown field `position`",
+            ),
+            (
+                r#"{"lighting":{"environment":{"surround":{"zenith":1,"horizon":0,"nadir":0,"sky":1}}}}"#,
+                "unknown field `sky`",
             ),
         ] {
             let error = RenderRequest::from_json(json).unwrap_err().to_string();

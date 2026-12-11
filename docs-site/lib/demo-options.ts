@@ -238,7 +238,7 @@ export const demoControlTemplates = (d: number): Readonly<Record<string, DemoCon
   label: { kind: 'text' },
   ambient: { kind: 'range', min: 0, max: 1, step: 0.01 },
   exposure: { kind: 'range', min: 0.1, max: 4, step: 0.05 },
-  environment: { kind: 'choice', choices: ['studio', 'none'] },
+  environment: { kind: 'choice', choices: ['studio', 'room', 'none'] },
   space: { kind: 'choice', choices: ['view', 'world'] },
   color: { kind: 'triple', min: 0, max: 4, step: 0.05 },
   baseColorFactor: { kind: 'colour' },

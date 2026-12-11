@@ -38,43 +38,121 @@ export type RenderHeadlamp = {
 };
 
 /**
- * One rectangular emitter of a card environment, as drei's `Lightformer`
- * with `form="rect"` places it in the Tau viewer's studio. Lengths are in
- * scene radii. The environment turns with the camera, so the axes are view
- * space: `+x` right, `+y` up, `+z` toward the viewer.
+ * One card of an analytic environment: a flat, rounded rectangle on the
+ * environment sphere, facing its centre, like a softbox seen from the subject.
+ * It adds its radiance over the surround and over any card it overlaps. The
+ * fields and their meaning are the Tau viewer's `ViewerEnvironmentCard`, so its
+ * studio maps field for field.
  *
  * @public
  */
-export type RenderLightCard = {
-  /** Card center; each axis within `renderImageRigExtentRange`, not the scene center itself. */
-  readonly position: readonly [number, number, number];
-  /** Width and height, each above 0 and at most the top of `renderImageRigExtentRange`. */
-  readonly size: readonly [number, number];
-  /** Linear radiance of the card's white face within `renderImageLightCardIntensityRange`. */
-  readonly intensity: number;
+export type RenderEnvironmentCard = {
   /**
-   * Euler XYZ rotation in radians. Omitted turns the card's face toward the
-   * scene center, as `Lightformer`'s default target does.
+   * Direction of the card's centre in the environment's space (view space:
+   * `+x` right, `+y` up, `+z` toward the viewer). Any finite non-zero vector;
+   * the renderer normalizes it.
    */
-  readonly rotation?: readonly [number, number, number];
+  readonly direction: readonly [x: number, y: number, z: number];
+  /**
+   * Width and height in degrees, each within `renderImageEnvironmentCardSizeRange`,
+   * measured on the plane tangent at the card's centre (gnomonic projection):
+   * the half extents are `tan(size / 2)`.
+   */
+  readonly size: readonly [widthDegrees: number, heightDegrees: number];
+  /** Linear radiance the card adds, within `renderImageRadianceRange`. */
+  readonly radiance: number;
+  /**
+   * Corner radius as a fraction of the smaller half extent, within
+   * `renderImageEnvironmentCardRoundnessRange`: 0 is a sharp rectangle, 1 a stadium.
+   *
+   * @default 0
+   */
+  readonly roundness?: number;
+  /**
+   * Width of the soft edge in degrees, within `renderImageEnvironmentCardFeatherRange`,
+   * measured inward from the outline on the card's tangent plane at its
+   * centre's scale; 0 is a hard edge. Coverage falls as `1 − s(t)` with
+   * `s(t) = t²(3 − 2t)`.
+   *
+   * @default 0
+   */
+  readonly featherDegrees?: number;
+  /**
+   * Turn about the card's direction in degrees, counter-clockwise as seen from
+   * the subject. At 0 the card's height runs along the plane through its
+   * direction and `+y`; a card straight above takes `−z` as its up, and one
+   * straight below takes `+z`.
+   *
+   * @default 0
+   */
+  readonly rollDegrees?: number;
 };
 
 /**
- * Environment settings. The environment supplies specular reflection and
- * diffuse irradiance, prefiltered as Three.js's PMREM.
+ * Radiance of an analytic environment away from its cards, by elevation:
+ * `horizon + (zenith − horizon) · s(y)` above the horizon and
+ * `horizon + (nadir − horizon) · s(−y)` below it, where `y` is the direction's
+ * up component and `s(t) = t²(3 − 2t)`. Each value is linear radiance within
+ * `renderImageRadianceRange`.
  *
  * @public
  */
-export type RenderEnvironment = {
+export type RenderEnvironmentSurround = {
+  /** Radiance straight up. */
+  readonly zenith: number;
+  /** Radiance at the horizon. */
+  readonly horizon: number;
+  /** Radiance straight down. */
+  readonly nadir: number;
+};
+
+/**
+ * A named environment at an intensity.
+ *
+ * @public
+ */
+export type RenderEnvironmentPreset = {
   /**
-   * Rectangular emitters to prefilter the environment from, at most
-   * `renderImageMaxLightCards`, over black. Omitted keeps the neutral room.
-   * Each distinct card set is prefiltered once per renderer and reused.
+   * `'room'` is Three.js's neutral `RoomEnvironment`. `'studio'` is the Tau
+   * viewer's default environment, which is the room in this release; it
+   * follows the viewer when the viewer's default changes.
    */
-  readonly cards?: readonly RenderLightCard[];
+  readonly preset: 'studio' | 'room';
   /** Multiplier on environment radiance within `renderImageEnvironmentIntensityRange`. @default 1 */
   readonly intensity?: number;
+  /** Space the environment is fixed in. `'view'` turns it with the camera, as the viewer's does. @default 'view' */
+  readonly space?: 'view';
 };
+
+/**
+ * An environment described as a radiance function of direction: a graded
+ * surround plus additive cards, evaluated exactly as the Tau viewer's
+ * `evaluateViewerStudioRadiance`. At least one of `surround` and `cards` is
+ * required; an omitted surround is black. Each distinct environment is
+ * prefiltered once per renderer and reused; `intensity` and `space` never
+ * cause a second prefilter. Radiance is grey.
+ *
+ * @public
+ */
+export type RenderAnalyticEnvironment = {
+  /** Radiance away from the cards, graded by elevation. @default black */
+  readonly surround?: RenderEnvironmentSurround;
+  /** At most `renderImageMaxEnvironmentCards` cards. @default [] */
+  readonly cards?: readonly RenderEnvironmentCard[];
+  /** Multiplier on environment radiance within `renderImageEnvironmentIntensityRange`. @default 1 */
+  readonly intensity?: number;
+  /** Space the cards' directions are in. `'view'` turns the environment with the camera, as the viewer's does. @default 'view' */
+  readonly space?: 'view';
+};
+
+/**
+ * An environment object, which states its content: a preset, or an analytic
+ * environment. The environment supplies specular reflection and diffuse
+ * irradiance, prefiltered as Three.js's PMREM.
+ *
+ * @public
+ */
+export type RenderEnvironment = RenderEnvironmentPreset | RenderAnalyticEnvironment;
 
 /**
  * Explicit rig. Omitted fields inherit the studio values, except that a
@@ -102,13 +180,14 @@ export type RenderLightingRig = {
    */
   readonly ambient?: number;
   /**
-   * `'studio'` is Three.js's neutral room (`RoomEnvironment`), the Tau
-   * viewer's default; `'none'` removes environment light; an object sets its
-   * intensity or prefilters it from light cards.
+   * `'studio'` is the Tau viewer's default environment, in this release
+   * Three.js's neutral room; `'room'` is that room by name; `'none'` removes
+   * environment light; an object names a preset at an intensity or describes
+   * an analytic environment of a surround and cards.
    *
    * @default 'studio'
    */
-  readonly environment?: 'studio' | 'none' | RenderEnvironment;
+  readonly environment?: 'studio' | 'room' | 'none' | RenderEnvironment;
   /**
    * Frame the directions are authored in. `'world'` fixes the lights to the
    * request's caller world whatever camera is used, so views of one subject
@@ -605,13 +684,18 @@ type StrictItems<Items extends readonly Shape[], Shape> = {
   readonly [Index in keyof Items]: Items[Index] extends Shape ? NoExtraKeys<Items[Index], Shape> : never;
 };
 
-type StrictEnvironment<Environment> = Environment extends RenderEnvironment
-  ? NoExtraKeys<Environment, RenderEnvironment> & {
-      readonly cards?: Environment['cards'] extends readonly RenderLightCard[]
-        ? StrictItems<Environment['cards'], RenderLightCard>
-        : Environment['cards'];
-    }
-  : Environment;
+type StrictEnvironment<Environment> = Environment extends { readonly preset: unknown }
+  ? NoExtraKeys<Environment, RenderEnvironmentPreset>
+  : Environment extends RenderAnalyticEnvironment
+    ? Environment extends { readonly surround: unknown } | { readonly cards: unknown }
+      ? NoExtraKeys<Environment, RenderAnalyticEnvironment> & {
+          readonly surround?: NoExtraKeys<Environment['surround'], RenderEnvironmentSurround>;
+          readonly cards?: Environment['cards'] extends readonly RenderEnvironmentCard[]
+            ? StrictItems<Environment['cards'], RenderEnvironmentCard>
+            : Environment['cards'];
+        }
+      : never
+    : Environment;
 
 type StrictLighting<Lighting> = Lighting extends RenderLightingRig
   ? NoExtraKeys<Lighting, RenderLightingRig> & {
@@ -778,9 +862,18 @@ const lightingKeys = new Set(['lights', 'headlamp', 'ambient', 'environment', 's
 
 const headlampKeys = new Set(['intensity', 'rightOffset', 'upOffset']);
 
-const environmentKeys = new Set(['cards', 'intensity']);
+const environmentKeys = new Set(['preset', 'surround', 'cards', 'intensity', 'space']);
 
-const lightCardKeys = new Set(['position', 'size', 'intensity', 'rotation']);
+const environmentSurroundKeys = new Set(['zenith', 'horizon', 'nadir']);
+
+const environmentCardKeys = new Set([
+  'direction',
+  'size',
+  'radiance',
+  'roundness',
+  'featherDegrees',
+  'rollDegrees',
+]);
 
 const aoKeys = new Set([
   'radiusPixels',
@@ -831,14 +924,23 @@ export const renderImageMaxSections = 8;
 /** Most directional lights one rig may carry, the headlamp included. @public */
 export const renderImageMaxLights = 8;
 
-/** Most light cards one environment may carry. @public */
-export const renderImageMaxLightCards = 16;
+/** Most cards one analytic environment may carry. @public */
+export const renderImageMaxEnvironmentCards = 16;
 
-/** Inclusive bounds, in scene radii, for headlamp offsets and light-card position axes and sizes. @public */
+/** Inclusive bounds, in scene radii, for headlamp offsets. @public */
 export const renderImageRigExtentRange = [-64, 64] as const;
 
-/** Inclusive bounds for a light card's linear radiance. @public */
-export const renderImageLightCardIntensityRange = [0, 4096] as const;
+/** Inclusive bounds for linear radiance: environment card radiance and surround values. @public */
+export const renderImageRadianceRange = [0, 4096] as const;
+
+/** Inclusive bounds, in degrees, for an environment card's width and height. @public */
+export const renderImageEnvironmentCardSizeRange = [0.1, 170] as const;
+
+/** Inclusive bounds, in degrees, for an environment card's feather. @public */
+export const renderImageEnvironmentCardFeatherRange = [0, 45] as const;
+
+/** Inclusive bounds for an environment card's roundness. @public */
+export const renderImageEnvironmentCardRoundnessRange = [0, 1] as const;
 
 /** Inclusive bounds for the environment radiance multiplier. @public */
 export const renderImageEnvironmentIntensityRange = [0, 16] as const;
@@ -1240,45 +1342,82 @@ const validateHeadlamp = (headlamp: unknown): boolean => {
   return intensity !== 0;
 };
 
-const validateLightCard = (card: unknown, name: string): void => {
+const validateEnvironmentCard = (card: unknown, name: string): void => {
   if (!isRecord(card)) {
     throw new TypeError(`${name} must be an object`);
   }
-  assertKnownKeys(card, lightCardKeys, name);
-  const [minimum, maximum] = renderImageRigExtentRange;
-  const positionMessage = `${name}.position must contain three numbers between ${minimum} and ${maximum}`;
-  const position = finiteTriple(card['position'], positionMessage);
-  if (position.some((axis) => axis < minimum || axis > maximum)) {
-    throw new TypeError(positionMessage);
-  }
-  if (Math.hypot(...position) < minimumLightDirectionLength) {
-    throw new TypeError(`${name}.position must not be the scene center`);
+  assertKnownKeys(card, environmentCardKeys, name);
+  const direction = finiteTriple(card['direction'], `${name}.direction must contain three finite numbers`);
+  if (Math.hypot(...direction) < minimumLightDirectionLength) {
+    throw new TypeError(`${name}.direction must not be zero length`);
   }
   const size = card['size'];
+  const [minimum, maximum] = renderImageEnvironmentCardSizeRange;
   if (
     !isUnknownArray(size) ||
     size.length !== 2 ||
-    size.some((side) => typeof side !== 'number' || !Number.isFinite(side) || side <= 0 || side > maximum)
+    size.some(
+      (side) => typeof side !== 'number' || !Number.isFinite(side) || side < minimum || side > maximum,
+    )
   ) {
-    throw new TypeError(`${name}.size must contain two numbers above 0 and at most ${maximum}`);
+    throw new TypeError(`${name}.size must contain two numbers between ${minimum} and ${maximum} degrees`);
   }
-  assertRange(card['intensity'], `${name}.intensity`, renderImageLightCardIntensityRange);
-  if (card['rotation'] !== undefined) {
-    finiteTriple(card['rotation'], `${name}.rotation must contain three finite numbers`);
+  assertRange(card['radiance'], `${name}.radiance`, renderImageRadianceRange);
+  if (card['roundness'] !== undefined) {
+    assertRange(card['roundness'], `${name}.roundness`, renderImageEnvironmentCardRoundnessRange);
+  }
+  if (card['featherDegrees'] !== undefined) {
+    assertRange(card['featherDegrees'], `${name}.featherDegrees`, renderImageEnvironmentCardFeatherRange);
+  }
+  if (card['rollDegrees'] !== undefined) {
+    assertFinite(card['rollDegrees'], `${name}.rollDegrees`);
+  }
+};
+
+const validateEnvironmentSurround = (surround: unknown): void => {
+  const name = 'lighting.environment.surround';
+  if (!isRecord(surround)) {
+    throw new TypeError(`${name} must be an object`);
+  }
+  assertKnownKeys(surround, environmentSurroundKeys, name);
+  for (const key of ['zenith', 'horizon', 'nadir'] as const) {
+    assertRange(surround[key], `${name}.${key}`, renderImageRadianceRange);
   }
 };
 
 const validateEnvironment = (environment: unknown): void => {
-  if (environment === undefined || environment === 'studio' || environment === 'none') {
+  if (
+    environment === undefined ||
+    environment === 'studio' ||
+    environment === 'room' ||
+    environment === 'none'
+  ) {
     return;
   }
   if (!isRecord(environment)) {
-    throw new TypeError('lighting.environment must be studio, none or an environment object');
+    throw new TypeError('lighting.environment must be studio, room, none or an environment object');
   }
   assertKnownKeys(environment, environmentKeys, 'lighting.environment');
-  const { cards, intensity } = environment;
+  const { preset, surround, cards, intensity, space } = environment;
   if (intensity !== undefined) {
     assertRange(intensity, 'lighting.environment.intensity', renderImageEnvironmentIntensityRange);
+  }
+  assertOptionalEnum(space, 'lighting.environment.space', ['view']);
+  if (preset !== undefined) {
+    assertOptionalEnum(preset, 'lighting.environment.preset', ['studio', 'room']);
+    if (surround !== undefined || cards !== undefined) {
+      throw new TypeError('lighting.environment.preset cannot be combined with surround or cards');
+    }
+    return;
+  }
+  if (surround === undefined && cards === undefined) {
+    // An object without content used to mean the room by omission.
+    throw new TypeError(
+      "lighting.environment must state its content: preset, surround or cards (use { preset: 'room' } for the room)",
+    );
+  }
+  if (surround !== undefined) {
+    validateEnvironmentSurround(surround);
   }
   if (cards === undefined) {
     return;
@@ -1286,11 +1425,13 @@ const validateEnvironment = (environment: unknown): void => {
   if (!isUnknownArray(cards)) {
     throw new TypeError('lighting.environment.cards must be an array');
   }
-  if (cards.length > renderImageMaxLightCards) {
-    throw new TypeError(`lighting.environment.cards must contain at most ${renderImageMaxLightCards} cards`);
+  if (cards.length > renderImageMaxEnvironmentCards) {
+    throw new TypeError(
+      `lighting.environment.cards must contain at most ${renderImageMaxEnvironmentCards} cards`,
+    );
   }
   for (const [index, card] of cards.entries()) {
-    validateLightCard(card, `lighting.environment.cards[${index}]`);
+    validateEnvironmentCard(card, `lighting.environment.cards[${index}]`);
   }
 };
 

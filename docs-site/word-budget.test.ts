@@ -50,8 +50,12 @@ const countWords = (source: string): number => source.split(/\s+/u).filter(Boole
 // each with the `###` heading api-coverage requires, a one-line summary, its
 // type table and a constants row; the fields are documented in JSDoc. Measured
 // 3,518 / 13,751; the lighting guide shrinks.
+// The analytic environment replaces the light-card type with four public types
+// (preset, analytic environment, surround, card) and the environment union's
+// own summary, and two constants with five, each with its heading, summary and
+// constants row: measured 3,718 / 13,963.
 const pageCeilings: Readonly<Record<string, number>> = {
-  'api.mdx': 3_520,
+  'api.mdx': 3_720,
   'guides/choose-visible-geometry.mdx': 373,
   'guides/render-section-views.mdx': 360,
   'guides/format-and-annotate.mdx': 830,
@@ -69,7 +73,7 @@ const pageCeilings: Readonly<Record<string, number>> = {
   'install.mdx': 740,
   'tutorial.mdx': 696,
 };
-const siteCeiling = 13_755;
+const siteCeiling = 13_965;
 
 const pages = globSync('**/*.mdx', { cwd: docsDir })
   .toSorted()

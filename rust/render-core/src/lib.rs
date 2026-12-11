@@ -176,29 +176,51 @@ impl Headlamp {
     }
 }
 
-/// One rectangular emitter of a card environment — a drei `Lightformer` with
-/// `form="rect"`. Units are scene radii in the environment's own frame, which
-/// is view space (x right, y up, z toward the viewer): the environment turns
-/// with the camera, as the viewer's does. Because the environment is captured
-/// from the scene centre, only the angles cards subtend matter.
+/// One card of an analytic environment: a flat, rounded rectangle on the
+/// environment sphere, facing its centre. Angles are degrees; directions are
+/// view space (x right, y up, z toward the viewer), so the environment turns
+/// with the camera, as the viewer's does. The fields and their meaning are the
+/// Tau viewer's `ViewerEnvironmentCard`.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct LightCard {
-    pub position: [f32; 3],
-    /// Width and height of the card.
+pub struct EnvironmentCard {
+    /// Direction of the card's centre; normalized on use, never zero.
+    pub direction: [f32; 3],
+    /// Width and height subtended on the plane tangent at the centre
+    /// (gnomonic): half extents are `tan(size / 2)`.
     pub size: [f32; 2],
-    /// Linear radiance of the card's face.
-    pub intensity: f32,
-    /// Euler XYZ rotation in radians; `None` turns the card's face toward the
-    /// centre, as `Lightformer`'s default target does.
-    pub rotation: Option<[f32; 3]>,
+    /// Linear radiance added over the surround and any overlapping card.
+    pub radiance: f32,
+    /// Corner radius as a fraction of the smaller half extent.
+    pub roundness: f32,
+    /// Soft edge width inside the outline, at the card centre's scale.
+    pub feather_degrees: f32,
+    /// Counter-clockwise turn about the direction, seen from the subject.
+    pub roll_degrees: f32,
 }
 
-/// Environment radiance: Three.js's neutral room (`RoomEnvironment`), or one
-/// prefiltered from light cards.
+/// Radiance away from the cards, graded by elevation with a smoothstep from
+/// the horizon to the zenith above and to the nadir below.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct EnvironmentSurround {
+    pub zenith: f32,
+    pub horizon: f32,
+    pub nadir: f32,
+}
+
+/// An environment described as a radiance function of direction: a surround
+/// plus additive cards. An omitted surround is black.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct AnalyticEnvironment {
+    pub surround: EnvironmentSurround,
+    pub cards: Vec<EnvironmentCard>,
+}
+
+/// Environment radiance: Three.js's neutral room (`RoomEnvironment`), or an
+/// analytic environment prefiltered at run time.
 #[derive(Debug, Clone, PartialEq)]
 pub enum EnvironmentSource {
     Room,
-    Cards(Vec<LightCard>),
+    Analytic(AnalyticEnvironment),
 }
 
 /// A validated lighting rig, uploaded verbatim into the `Frame` uniform.
@@ -228,8 +250,8 @@ const VIEWER_AMBIENT: f32 = 0.1 * 1.15 / std::f32::consts::PI;
 /// Uniform-array capacity for the headlamp and [`ResolvedLighting::lights`].
 pub const MAX_LIGHTS: usize = 8;
 
-/// Most cards one card environment may carry.
-pub const MAX_LIGHT_CARDS: usize = 16;
+/// Most cards one analytic environment may carry.
+pub const MAX_ENVIRONMENT_CARDS: usize = 16;
 
 /// Source glTF primitive instance selected for presentation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

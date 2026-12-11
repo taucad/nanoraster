@@ -187,9 +187,13 @@ source; material shading does not replace them with image edge detection.
 - Lighting defaults to the Tau viewer's dark-scheme rig: a captured
   neutral-room PMREM, a camera-relative headlamp, flat ambient, integrated GGX
   and PBR Neutral tone mapping. `toneMapping` also offers three.js's ACES
-  Filmic, linear and no-op operators. `lighting.environment: { cards }`
-  prefilters up to 16 rectangular light cards in place of the room, once per
-  renderer and card set. No HDR environment-file loader is included.
+  Filmic, linear and no-op operators. `lighting.environment: { surround, cards }`
+  is an analytic environment, the Tau viewer's softbox studio contract: a
+  graded surround plus up to 16 rounded, feathered cards sized in degrees,
+  view-locked and grey, prefiltered once per renderer and environment. Its
+  radiance matches the viewer's `evaluateViewerStudioRadiance` within float
+  tolerance on a golden fixture (`tests/fixtures/environment`). No HDR
+  environment-file loader is included.
 - Ambient occlusion is on by default and matches the viewer's
   post-processing: a depth pass that also writes view-space mesh normals,
   three.js 0.184's GTAO estimate with XeGTAO's smooth distance falloff and an edge-aware denoise at half resolution,

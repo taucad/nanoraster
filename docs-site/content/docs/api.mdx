@@ -495,15 +495,53 @@ The camera-relative key light.
 
 ### `RenderEnvironment`
 
-Environment intensity, or light cards replacing the room.
+```typescript
+export type RenderEnvironment = RenderEnvironmentPreset | RenderAnalyticEnvironment;
+```
 
-<auto-type-table path="./props.ts" name="RenderEnvironment" caption="RenderEnvironment properties" />
+An environment object states its content: a preset at an intensity, or an
+analytic environment. An object with neither, such as `{ intensity: 1 }`, is
+rejected. The names `'studio'`, `'room'` and `'none'` are the short forms.
 
-### `RenderLightCard`
+### `RenderEnvironmentPreset`
 
-One rectangular emitter, like a drei `Lightformer`.
+A named environment. `'room'` is three.js's `RoomEnvironment`. `'studio'` is
+the Tau viewer's default environment, which is the room in this release.
 
-<auto-type-table path="./props.ts" name="RenderLightCard" caption="RenderLightCard properties" />
+<auto-type-table
+  path="./props.ts"
+  name="RenderEnvironmentPreset"
+  caption="RenderEnvironmentPreset properties"
+/>
+
+### `RenderAnalyticEnvironment`
+
+A radiance function of direction: a graded surround plus cards that add over
+it and over each other. It evaluates the Tau viewer's
+`evaluateViewerStudioRadiance`, so the viewer's softbox studio maps field for
+field. Each distinct environment is prefiltered once per renderer.
+
+<auto-type-table
+  path="./props.ts"
+  name="RenderAnalyticEnvironment"
+  caption="RenderAnalyticEnvironment properties"
+/>
+
+### `RenderEnvironmentSurround`
+
+Radiance away from the cards, graded by elevation with `s(t) = t²(3 − 2t)`.
+
+<auto-type-table
+  path="./props.ts"
+  name="RenderEnvironmentSurround"
+  caption="RenderEnvironmentSurround properties"
+/>
+
+### `RenderEnvironmentCard`
+
+One softbox: a rounded, feathered rectangle at a direction, sized in degrees.
+
+<auto-type-table path="./props.ts" name="RenderEnvironmentCard" caption="RenderEnvironmentCard properties" />
 
 ### `RenderLight`
 
@@ -691,28 +729,31 @@ Every bound and pattern that the validator applies, as the exact runtime
 values. Import them instead of restating values, so caller-side checks cannot
 drift.
 
-| Export                                 | Runtime value                             | Unit or syntax              | Affected field              |
-| -------------------------------------- | ----------------------------------------- | --------------------------- | --------------------------- |
-| `renderImageDimensionRange`            | `readonly [16, 8192]`                     | pixels                      | `width`, `height`           |
-| `renderImageQualityRange`              | `readonly [0, 1]`                         | normalised encoder quality  | `quality`                   |
-| `renderImageMarginRange`               | `readonly [0, 0.5]`                       | minimum empty fraction      | `camera.margin`             |
-| `renderImageVerticalFieldOfViewRange`  | `readonly [1, 179]`                       | degrees                     | `verticalFieldOfView`       |
-| `renderImageZoomRange`                 | `readonly [0.01, 100]`                    | magnification               | `zoom`                      |
-| `renderImageLineWidthRange`            | `readonly [0.25, 16]`                     | output pixels               | `lineWidth`                 |
-| `renderImageAnnotatedMinDimension`     | `192`                                     | pixels                      | annotated `width`, `height` |
-| `renderImageLabelMaxLength`            | `64`                                      | Unicode code points         | `label`                     |
-| `renderImageLabelPattern`              | `/^[\u0020-\u007E\u00B5\u2014\u2212]+$/u` | supported characters        | `label`                     |
-| `renderImageViewIdPattern`             | `/^[\dA-Za-z][\w-]{0,63}$/u`              | identifier syntax           | `id`                        |
-| `renderImageBackgroundPattern`         | `/^#[\dA-Fa-f]{6}(?:[\dA-Fa-f]{2})?$/u`   | hexadecimal colour          | `background`                |
-| `renderImageMaxLights`                 | `8`                                       | lights per rig              | `lighting.lights`           |
-| `renderImageMaxLightCards`             | `16`                                      | cards per environment       | `environment.cards`         |
-| `renderImageRigExtentRange`            | `readonly [-64, 64]`                      | scene radii                 | headlamp offsets, cards     |
-| `renderImageLightCardIntensityRange`   | `readonly [0, 4096]`                      | linear radiance             | `cards[].intensity`         |
-| `renderImageEnvironmentIntensityRange` | `readonly [0, 16]`                        | linear multiplier           | `environment.intensity`     |
-| `renderImageMaxSections`               | `8`                                       | planes per request          | `sections.planes`           |
-| `renderImageLightColorRange`           | `readonly [0, 32]`                        | linear radiance per channel | `lighting.lights[].color`   |
-| `renderImageAmbientRange`              | `readonly [0, 4]`                         | diffuse multiplier          | `lighting.ambient`          |
-| `renderImageExposureRange`             | `readonly [0.01, 16]`                     | linear multiplier           | `lighting.exposure`         |
+| Export                                     | Runtime value                             | Unit or syntax              | Affected field                 |
+| ------------------------------------------ | ----------------------------------------- | --------------------------- | ------------------------------ |
+| `renderImageDimensionRange`                | `readonly [16, 8192]`                     | pixels                      | `width`, `height`              |
+| `renderImageQualityRange`                  | `readonly [0, 1]`                         | normalised encoder quality  | `quality`                      |
+| `renderImageMarginRange`                   | `readonly [0, 0.5]`                       | minimum empty fraction      | `camera.margin`                |
+| `renderImageVerticalFieldOfViewRange`      | `readonly [1, 179]`                       | degrees                     | `verticalFieldOfView`          |
+| `renderImageZoomRange`                     | `readonly [0.01, 100]`                    | magnification               | `zoom`                         |
+| `renderImageLineWidthRange`                | `readonly [0.25, 16]`                     | output pixels               | `lineWidth`                    |
+| `renderImageAnnotatedMinDimension`         | `192`                                     | pixels                      | annotated `width`, `height`    |
+| `renderImageLabelMaxLength`                | `64`                                      | Unicode code points         | `label`                        |
+| `renderImageLabelPattern`                  | `/^[\u0020-\u007E\u00B5\u2014\u2212]+$/u` | supported characters        | `label`                        |
+| `renderImageViewIdPattern`                 | `/^[\dA-Za-z][\w-]{0,63}$/u`              | identifier syntax           | `id`                           |
+| `renderImageBackgroundPattern`             | `/^#[\dA-Fa-f]{6}(?:[\dA-Fa-f]{2})?$/u`   | hexadecimal colour          | `background`                   |
+| `renderImageMaxLights`                     | `8`                                       | lights per rig              | `lighting.lights`              |
+| `renderImageMaxEnvironmentCards`           | `16`                                      | cards per environment       | `environment.cards`            |
+| `renderImageRigExtentRange`                | `readonly [-64, 64]`                      | scene radii                 | headlamp offsets               |
+| `renderImageRadianceRange`                 | `readonly [0, 4096]`                      | linear radiance             | `cards[].radiance`, `surround` |
+| `renderImageEnvironmentCardSizeRange`      | `readonly [0.1, 170]`                     | degrees                     | `cards[].size`                 |
+| `renderImageEnvironmentCardFeatherRange`   | `readonly [0, 45]`                        | degrees                     | `cards[].featherDegrees`       |
+| `renderImageEnvironmentCardRoundnessRange` | `readonly [0, 1]`                         | fraction of half extent     | `cards[].roundness`            |
+| `renderImageEnvironmentIntensityRange`     | `readonly [0, 16]`                        | linear multiplier           | `environment.intensity`        |
+| `renderImageMaxSections`                   | `8`                                       | planes per request          | `sections.planes`              |
+| `renderImageLightColorRange`               | `readonly [0, 32]`                        | linear radiance per channel | `lighting.lights[].color`      |
+| `renderImageAmbientRange`                  | `readonly [0, 4]`                         | diffuse multiplier          | `lighting.ambient`             |
+| `renderImageExposureRange`                 | `readonly [0.01, 16]`                     | linear multiplier           | `lighting.exposure`            |
 
 ```typescript
 import { renderImageDimensionRange } from 'nanoraster';
@@ -775,17 +816,29 @@ the first character.
 
 The directional-light cap for one rig.
 
-### `renderImageMaxLightCards`
+### `renderImageMaxEnvironmentCards`
 
-The light-card cap for one environment.
+The card cap for one analytic environment.
 
 ### `renderImageRigExtentRange`
 
-Bounds for headlamp offsets and card positions and sizes.
+Bounds for headlamp offsets.
 
-### `renderImageLightCardIntensityRange`
+### `renderImageRadianceRange`
 
-Bounds for a light card's radiance.
+Bounds for linear radiance: card radiance and surround values.
+
+### `renderImageEnvironmentCardSizeRange`
+
+Bounds for a card's width and height in degrees.
+
+### `renderImageEnvironmentCardFeatherRange`
+
+Bounds for a card's feather in degrees.
+
+### `renderImageEnvironmentCardRoundnessRange`
+
+Bounds for a card's roundness.
 
 ### `renderImageEnvironmentIntensityRange`
 
