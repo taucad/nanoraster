@@ -69,5 +69,6 @@ fn fs_bloom_composite(in: BloomOut) -> @location(0) vec4<f32> {
         + level_weight(0.6) * textureSampleLevel(level2, linear, in.uv, 0.0)
         + level_weight(0.4) * textureSampleLevel(level3, linear, in.uv, 0.0)
         + level_weight(0.2) * textureSampleLevel(level4, linear, in.uv, 0.0);
-    return sum * bloom.strength;
+    // Saturate at the half-float maximum rather than overflow to infinity.
+    return min(sum * bloom.strength, vec4<f32>(65504.0));
 }

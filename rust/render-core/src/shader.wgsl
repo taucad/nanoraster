@@ -450,8 +450,9 @@ fn fs_output(in: ScreenOut) -> @location(0) vec4<f32> {
 @fragment
 fn fs_output_glow(in: ScreenOut) -> @location(0) vec4<f32> {
     let frame_color = over_background(in);
-    let glow = tone_map(textureSampleLevel(glow_scene, scene_sampler, in.uv, 0.0).rgb, frame.exposure,
-        bitcast<u32>(frame.display.y));
+    // Without a tone map the glow can exceed 1; a screen blend takes at most 1.
+    let glow = saturate(tone_map(textureSampleLevel(glow_scene, scene_sampler, in.uv, 0.0).rgb,
+        frame.exposure, bitcast<u32>(frame.display.y)));
     let coverage = max(glow.r, max(glow.g, glow.b));
     return vec4<f32>(frame_color.rgb * (1.0 - glow) + glow, frame_color.a + coverage * (1.0 - frame_color.a));
 }

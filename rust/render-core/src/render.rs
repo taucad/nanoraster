@@ -163,6 +163,8 @@ struct PipelinePair {
     screen: wgpu::RenderPipeline,
     mip: wgpu::RenderPipeline,
     cap: wgpu::RenderPipeline,
+    /// Clears the light-source target under section caps before the bloom.
+    cap_mask: Option<wgpu::RenderPipeline>,
     line: wgpu::RenderPipeline,
     /// `line` for the surface pass, beside the light-source target when it is drawn.
     surface_line: wgpu::RenderPipeline,
@@ -1400,36 +1402,61 @@ fn create_pipeline_pair(
             4 => Float32x2
         ],
     };
-    let cap = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("section cap"),
-        layout: Some(pipeline_layout),
-        vertex: wgpu::VertexState {
-            module: shaders.common,
-            entry_point: Some("vs_cap"),
-            compilation_options: Default::default(),
-            buffers: &[Some(cap_layout)],
-        },
-        fragment: Some(wgpu::FragmentState {
-            module: shaders.common,
-            entry_point: Some("fs_cap"),
-            compilation_options: Default::default(),
-            targets: std::slice::from_ref(&color_target),
-        }),
-        primitive: wgpu::PrimitiveState {
-            topology: wgpu::PrimitiveTopology::TriangleList,
-            cull_mode: None,
-            ..Default::default()
-        },
-        depth_stencil: Some(wgpu::DepthStencilState {
-            format: DEPTH_FORMAT,
-            depth_write_enabled: Some(true),
-            depth_compare: Some(wgpu::CompareFunction::LessEqual),
-            stencil: wgpu::StencilState::default(),
-            bias: wgpu::DepthBiasState::default(),
-        }),
-        multisample,
-        multiview_mask: None,
-        cache: None,
+    let make_cap = |label, target: &wgpu::ColorTargetState, depth_write| {
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(label),
+            layout: Some(pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: shaders.common,
+                entry_point: Some("vs_cap"),
+                compilation_options: Default::default(),
+                buffers: &[Some(cap_layout.clone())],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: shaders.common,
+                entry_point: Some("fs_cap"),
+                compilation_options: Default::default(),
+                targets: &[Some(target.clone())],
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(depth_write),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample,
+            multiview_mask: None,
+            cache: None,
+        })
+    };
+    let cap = make_cap(
+        "section cap",
+        color_target.as_ref().expect("colour target"),
+        true,
+    );
+    // Caps hide the surfaces behind them from the bloom too: they clear the
+    // light-source target where they draw, as opaque surfaces do.
+    let cap_mask = emission.glow.then(|| {
+        let clear = wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::Zero,
+            dst_factor: wgpu::BlendFactor::Zero,
+            operation: wgpu::BlendOperation::Add,
+        };
+        let target = wgpu::ColorTargetState {
+            format: HDR_FORMAT,
+            blend: Some(wgpu::BlendState {
+                color: clear,
+                alpha: clear,
+            }),
+            write_mask: wgpu::ColorWrites::ALL,
+        };
+        make_cap("section cap light-source mask", &target, false)
     });
 
     // Fullscreen passes: the display transform (surfaces to `composite_scene`
@@ -1496,6 +1523,7 @@ fn create_pipeline_pair(
             false,
         ),
         cap,
+        cap_mask,
         line,
         surface_line,
     }
@@ -2855,13 +2883,16 @@ impl Renderer {
         let has_transparency = !transparent.is_empty();
         let has_transmission = transparent.iter().any(|(_, _, mesh)| mesh.transmission);
         // The viewer adds its emission target and glow only while a visible
-        // material is a light source, so other scenes keep their passes.
+        // material is a light source, so other scenes keep their passes. A
+        // material that emits nothing is never one, even at threshold 0.
         let emission = EmissionPasses::new(
             opaque
                 .iter()
                 .map(|(_, mesh)| mesh)
                 .chain(transparent.iter().map(|(_, _, mesh)| mesh))
-                .any(|mesh| mesh.emission_peak >= options.emitter_threshold),
+                .any(|mesh| {
+                    mesh.emission_peak > 0.0 && mesh.emission_peak >= options.emitter_threshold
+                }),
             ao_active,
             options.bloom.is_some(),
         );
@@ -3295,6 +3326,37 @@ impl Renderer {
         if let (Some(bloom), Some(bloom_targets), Some(emission_view)) =
             (&options.bloom, &targets.bloom, &targets.emission_view)
         {
+            if let (Some(cap), Some(mask)) = (&presentation.cap, &pair.cap_mask) {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("section cap light-source mask"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: emission_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &targets.depth_view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    ..Default::default()
+                });
+                pass.set_bind_group(0, &state.frame_bind_group, &[]);
+                pass.set_bind_group(1, &state.default_material, &[]);
+                pass.set_bind_group(2, &state.identity_object, &[]);
+                pass.set_bind_group(3, &empty_resources, &[]);
+                pass.set_pipeline(mask);
+                pass.set_vertex_buffer(0, cap.vertices.slice(..));
+                pass.set_index_buffer(cap.indices.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..cap.index_count, 0, 0..1);
+            }
             crate::bloom::encode(
                 &state.device,
                 &state.queue,
@@ -6304,6 +6366,46 @@ mod tests {
             },
         );
         assert!(transparent[(96 + 1) * 4 + 3] > 0);
+        // Without a tone map the glow still only brightens: a screen blend
+        // takes at most 1.
+        let untoned = RenderOptions {
+            tone_mapping: crate::ToneMapping::None,
+            ..lamp_options()
+        };
+        let flat = render(&mut renderer, untoned.clone());
+        let flat_glow = render(
+            &mut renderer,
+            RenderOptions {
+                bloom: Some(crate::Bloom {
+                    strength: 3.0,
+                    radius: 1.0,
+                }),
+                ..untoned
+            },
+        );
+        assert!(
+            flat.iter()
+                .zip(&flat_glow)
+                .all(|(a, b)| b.saturating_add(1) >= *a)
+        );
+        // A surface that emits nothing is never a light source, even at
+        // threshold 0: the cube's grey faces add no target.
+        let grey = render_test_scene(&mut renderer, cube_with_edges(false), lamp_options()).rgba;
+        let targets = renderer.counters().target_allocations;
+        assert_eq!(
+            render_test_scene(
+                &mut renderer,
+                cube_with_edges(false),
+                RenderOptions {
+                    emitter_threshold: 0.0,
+                    bloom: Some(crate::Bloom::default()),
+                    ..lamp_options()
+                },
+            )
+            .rgba,
+            grey
+        );
+        assert_eq!(renderer.counters().target_allocations, targets);
         // Bloom comes and goes on one target set, deterministically.
         assert_eq!(render(&mut renderer, lamp_options()), lifted);
         assert_eq!(
@@ -6316,6 +6418,63 @@ mod tests {
             ),
             glowing
         );
+        renderer.take_uncaptured().expect("no uncaptured GPU error");
+    }
+
+    #[test]
+    fn section_caps_hide_the_light_sources_behind_them_from_the_bloom() {
+        // A double-sided lamp cut through its middle and seen straight through
+        // the cut: only the cap faces the camera, so the lamp's far wall emits
+        // behind it and the bloom must add nothing.
+        let mut renderer =
+            pollster::block_on(Renderer::new(wgpu::PowerPreference::HighPerformance)).expect("GPU");
+        let mut lamp = cube_scene();
+        let material = &mut lamp.meshes[0].primitives[0].material;
+        material.emissive = [4.0, 4.0, 4.0, 0.0];
+        material.coat[2] = 1.0;
+        let options = RenderOptions {
+            width: 64,
+            height: 64,
+            background: Some([0.0, 0.0, 0.0, 1.0]),
+            camera: RenderCamera::Fixed {
+                position: [5.0, 0.0, 0.0],
+                target: [0.0; 3],
+                up: [0.0, 1.0, 0.0],
+                projection: CameraProjection::Orthographic {
+                    vertical_span: Some(4.0),
+                    zoom: 1.0,
+                },
+                clipping: Some(crate::ClipPlanes {
+                    near: 0.1,
+                    far: 100.0,
+                }),
+            },
+            sections: Some(crate::Sections {
+                planes: vec![crate::SectionPlane {
+                    point: [0.0; 3],
+                    normal: [-1.0, 0.0, 0.0],
+                }],
+                clip_surfaces: true,
+                clip_lines: true,
+            }),
+            ..RenderOptions::default()
+        };
+        let plain = render_test_scene(&mut renderer, lamp.clone(), options.clone()).rgba;
+        let bloom = RenderOptions {
+            bloom: Some(crate::Bloom::default()),
+            ..options.clone()
+        };
+        assert_eq!(
+            render_test_scene(&mut renderer, lamp.clone(), bloom.clone()).rgba,
+            plain
+        );
+        // Without the cap the far wall shows and glows.
+        let uncut = RenderOptions {
+            sections: None,
+            ..bloom
+        };
+        let open = render_test_scene(&mut renderer, lamp, uncut).rgba;
+        assert_ne!(open, plain);
         renderer.take_uncaptured().expect("no uncaptured GPU error");
     }
 

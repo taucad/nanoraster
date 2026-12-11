@@ -7,9 +7,10 @@
   emissive colour times its emissive strength reaches `emitters.threshold`
   (default 0.6); AO visibility rises toward 1 by the emitted share of the
   pixel's luminance. Images of models with a light source, rendered with AO,
-  change; every other image keeps its bytes. Pass a threshold above any
-  emission in the model, such as `emitters: { threshold: 65504 }`, to keep
-  the previous pixels.
+  change; every other image keeps its bytes. Pass a threshold above every
+  emission peak in the model to keep the previous pixels:
+  `emitters: { threshold: 65504 }` covers any peak below the half-float
+  maximum, which a peak of exactly 65504 still reaches.
 - `lighting.environment` is one analytic description, the Tau viewer's softbox
   studio contract. Positional light cards are removed, with
   `RenderLightCard`, `renderImageMaxLightCards` and

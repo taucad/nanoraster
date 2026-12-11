@@ -221,9 +221,10 @@ export type RenderLightingRig = {
 export type RenderLighting = 'studio' | RenderLightingRig;
 
 /**
- * What counts as a light source. A material is one when the peak channel of
- * its emissive colour times its emissive strength reaches `threshold`; unlit
- * materials never are. Light sources keep their emitted light under ambient
+ * What counts as a light source. A material is one when it emits and the
+ * peak channel of its emissive colour times its emissive strength reaches
+ * `threshold`; its pixels glow where their mapped emission reaches it too.
+ * Unlit materials never are. Light sources keep their emitted light under ambient
  * occlusion and are the only surfaces that `bloom` spreads. Defaults are the
  * Tau viewer's.
  *
