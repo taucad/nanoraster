@@ -1,3 +1,14 @@
+## 0.11.1 (2026-12-11)
+
+### 🩹 Fixes
+
+- With an opaque `background`, the `ground`'s floor and light pool now draw over the finished frame after anti-aliasing and the edges, depth-tested against the surfaces, as the Tau viewer's overlay draws them: the contact shadow covers the outer half of the edge strokes along the part's floor-side silhouette and, where the surfaces' edge bias puts them behind the floor, the part's lowest pixels, and anti-aliasing no longer blends the floor into silhouettes. Renders with an opaque background and a ground change; every other request keeps its bytes. ([#153](https://github.com/taucad/nanoraster/pull/153))
+- An opaque `background`, flat or gradient, and the `ground` over it now lie behind the surfaces in linear light before anti-aliasing and the edges, as the Tau viewer draws its backdrop, and the glow joins them before anti-aliasing as the viewer's does. Silhouette, edge and glow pixels over an opaque background change; over a transparent or translucent background the composite keeps its bytes. Separately, ground occlusion now dims indirect light only, as the viewer's frames show, so any render with ground occlusion, whatever its background, is brighter near the floor. ([#151](https://github.com/taucad/nanoraster/pull/151))
+
+### ❤️ Thank You
+
+- Richard Fontein @rifont
+
 ## 0.11.0 (2026-12-11)
 
 ### 🚀 Features
