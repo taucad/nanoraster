@@ -42,7 +42,16 @@ struct Frame {
     line_color: vec4<f32>,
     // `display.w` of them are in use, as u32 bits.
     positional: array<PositionalLight, 4>,
+    // The ground's up axis and floor level, then its occlusion's falloff
+    // height, strength and upward share, for `GROUND_OCCLUSION`.
+    ground: vec4<f32>,
+    ground_occlusion: vec4<f32>,
 }
+
+// The Tau viewer's ground occlusion (`ground-occlusion.ts`): surfaces near
+// the floor lose indirect light, and the directional lights' direct light in
+// part, the more the more they face down.
+override GROUND_OCCLUSION: bool = false;
 
 @group(0) @binding(0) var<uniform> frame: Frame;
 
@@ -153,7 +162,17 @@ fn fs_mesh(in: MeshOut, @builtin(front_facing) front_facing: bool) -> MeshTarget
     let geometry_roughness = max(max(dxy.x, dxy.y), dxy.z);
     let rough = min(max(prim.pbr.y * mr.g, 0.0525) + geometry_roughness, 1.0);
     let alpha = rough * rough;
-    let ao = mix(1.0, sample_map(in, 3u).r, prim.misc.y);
+    var ao = mix(1.0, sample_map(in, 3u).r, prim.misc.y);
+    var ground_direct = 1.0;
+    if (GROUND_OCCLUSION) {
+        let height = max(dot(in.world_position, frame.ground.xyz) - frame.ground.w, 0.0);
+        let world_n = (transpose(frame.view) * vec4<f32>(geometric_n, 0.0)).xyz;
+        let downward = saturate(0.5 - 0.5 * dot(world_n, frame.ground.xyz));
+        let factor = 1.0 - frame.ground_occlusion.y * exp(-height / frame.ground_occlusion.x)
+            * mix(frame.ground_occlusion.z, 1.0, downward);
+        ao *= factor;
+        ground_direct = mix(1.0, factor, 0.6);
+    }
     let emission = prim.emissive.rgb * sample_map(in, 4u).rgb;
     let aniso_map = sample_map(in, 5u);
     let aniso = select(0.0, prim.anisotropy.x * aniso_map.b, ANISOTROPY_SHEEN);
@@ -243,6 +262,10 @@ fn fs_mesh(in: MeshOut, @builtin(front_facing) front_facing: bool) -> MeshTarget
             let spot = select(1.0, cone * cone * (3.0 - 2.0 * cone), light.radiance.w > 0.0);
             radiance = light.radiance.rgb * (spot / max(distance_squared, 0.01));
         }
+        var lit = radiance;
+        if (GROUND_OCCLUSION && i < frame.light_count) {
+            lit = radiance * ground_direct;
+        }
         let nl = max(dot(n, l), 0.0);
         let h = normalize(v + l);
         var f = material_fresnel(f0, f90, max(dot(v, h), 0.0), 0.0, 0.0);
@@ -250,9 +273,9 @@ fn fs_mesh(in: MeshOut, @builtin(front_facing) front_facing: bool) -> MeshTarget
             f = mix(f, film_fresnel(prim.iridescence.y, nv, film_thickness, f0), iridescence);
         }
         let energy = min(sheen_energy, 1.0 - sheen_weight * sheen_albedo(nl, sheen_rough));
-        diffuse_light += diffuse / PI * radiance * nl * energy;
+        diffuse_light += diffuse / PI * lit * nl * energy;
         specular_light += (f * anisotropic_ggx(n, t, b, v, l, alpha, aniso)
-            + direct_multi_scatter(f0, f90, fab_v, dfg(rough, nl))) * radiance * nl * energy;
+            + direct_multi_scatter(f0, f90, fab_v, dfg(rough, nl))) * lit * nl * energy;
         sheen_light += sheen * sheen_brdf(n, v, l, sheen_rough) * radiance * nl;
         let cnl = max(dot(coat_n, l), 0.0);
         let cnv = max(dot(coat_n, v), 0.0001);

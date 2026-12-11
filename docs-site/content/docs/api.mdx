@@ -237,10 +237,8 @@ export type RenderWorld = {
 };
 ```
 
-Declares the coordinate frame for camera, section, world-light, axes, and
-scale-bar values. It does not change the submitted GLB. The defaults are glTF
-`+Y` up, `+Z` forward, and metres. Up and forward must name distinct axes and
-form a right-handed frame. Every view in a batch shares the setting.
+The coordinate frame of camera, section, world-light, axes and scale-bar values; the GLB is unchanged. The defaults are glTF
+`+Y` up, `+Z` forward, and metres. Up and forward must be distinct axes. Every view in a batch shares the setting.
 
 ### `RenderPrimitiveReference`
 
@@ -286,8 +284,7 @@ cut contains every cap. A failed cut returns `parse`.
 
 The tagged camera contract. A fit camera supplies orientation, and nanoraster
 solves a geometry-tight optical target, distance, and clipping. A fixed camera
-preserves the caller-owned pose and projection. Perspective is rectilinear
-and preserves the requested field of view exactly.
+preserves the caller-owned pose and projection. Perspective is rectilinear, with the exact requested field of view.
 
 ```typescript
 export type RenderCamera =
@@ -312,18 +309,14 @@ export type RenderCamera =
     };
 ```
 
-The default fit camera looks from azimuth 45° and elevation 30° in the
-declared world, with `up` = `world.up`: in glTF world, direction
+The default fit camera looks from azimuth 45°, elevation 30°, with `up` = `world.up`: in glTF, direction
 `[0.6123724357, 0.5, 0.6123724357]` and up `[0, 1, 0]`. Margin defaults to
-`0.1`, field of view to `45` and zoom to `1`. `direction` points from the
-subject toward the camera; the fit may shift the optical axis to balance the
-projection.
+`0.1`, field of view to `45` and zoom to `1`. `direction` points from the subject to the camera; the fit may shift the optical axis.
 
 A fixed camera requires a position and target that do not coincide. A view
 collinear with `up` names no roll. Screen-up then becomes `world.forward`, or
 `world.up` along forward. Omitted clipping derives safe planes from referenced
-geometry. The renderer tightens an explicit range outside the referenced
-subject, without changing the visible geometry.
+geometry. An explicit range tightens to the referenced subject, keeping visible geometry.
 
 ### `RenderOrbit`
 
@@ -399,12 +392,9 @@ export type RenderImageView<Id extends string = string> = {
 };
 ```
 
-IDs must be unique within a request. `visiblePrimitives` draws and fits to
-this view's exact source instances; omit it to inherit the shared selection.
+IDs must be unique within a request. `visiblePrimitives` draws and fits this view's exact source instances, or inherits the shared selection.
 An empty selection needs a fixed camera, and per-view selection with
-`sections` is unsupported. The four per-view output overrides
-default to the shared value, follow the same validation, and flow into that
-entry's filename and MIME type. A view also
+`sections` is unsupported. The four per-view output overrides default to the shared value and set that entry's filename and MIME type. A view also
 accepts `format: 'raw'`. An omitted `camera` means the default fitted camera.
 
 <auto-type-table path="./props.ts" name="RenderImageView" caption="RenderImageView properties" />
@@ -459,6 +449,30 @@ source.
 
 <auto-type-table path="./props.ts" name="RenderBloom" caption="RenderBloom properties" />
 
+### `RenderGround`
+
+<auto-type-table path="./props.ts" name="RenderGround" caption="RenderGround properties" />
+
+### `RenderGroundShadow`
+
+<auto-type-table path="./props.ts" name="RenderGroundShadow" caption="RenderGroundShadow properties" />
+
+### `RenderGroundContact`
+
+<auto-type-table path="./props.ts" name="RenderGroundContact" caption="RenderGroundContact properties" />
+
+### `RenderGroundLight`
+
+<auto-type-table path="./props.ts" name="RenderGroundLight" caption="RenderGroundLight properties" />
+
+### `RenderGroundOcclusion`
+
+<auto-type-table path="./props.ts" name="RenderGroundOcclusion" caption="RenderGroundOcclusion properties" />
+
+### `RenderGroundPool`
+
+<auto-type-table path="./props.ts" name="RenderGroundPool" caption="RenderGroundPool properties" />
+
 ### `RenderColor`
 
 ```typescript
@@ -495,10 +509,8 @@ const renderCatalogue = async <const Options extends RenderImagesOptions>(
 export type RenderLighting = 'studio' | RenderLightingRig;
 ```
 
-The studio preset by name, or a rig. Three requests render the same bytes:
-omit `lighting`, pass `'studio'`, or state the studio values in full. One rig
-applies to every view of a batch. [Light the subject](guides/light-the-subject)
-shows each field in use.
+The studio preset by name, or a rig. Omitting `lighting`, passing `'studio'` and stating its values render the same bytes. One rig
+applies to every view of a batch. See [Light the subject](guides/light-the-subject).
 
 ### `RenderLightingRig`
 
@@ -539,9 +551,7 @@ the Tau viewer's default environment, which is the room in this release.
 ### `RenderAnalyticEnvironment`
 
 A radiance function of direction: a graded surround plus cards that add over
-it and over each other. It evaluates the Tau viewer's
-`evaluateViewerStudioRadiance`, so the viewer's softbox studio maps field for
-field. A renderer caches only its last environment's prefilter.
+it and over each other. It is the Tau viewer's `evaluateViewerStudioRadiance`; its softbox studio maps field for field. A renderer caches only its last environment's prefilter.
 
 <auto-type-table
   path="./props.ts"

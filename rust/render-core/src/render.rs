@@ -137,6 +137,8 @@ struct ShaderFeatures {
     texture_mask: u32,
     clearcoat: bool,
     anisotropy_sheen: bool,
+    /// The view's ground darkens surfaces near its floor.
+    ground_occlusion: bool,
 }
 
 /// Scene handle: parsed CPU geometry plus its GPU buffers. The parsed half is
@@ -245,6 +247,8 @@ pub(crate) struct PresentationBuffers {
     identity_object: Option<wgpu::BindGroup>,
     /// Per plane and source section outcome, reported through timings.
     pub(crate) sections: Vec<crate::section::SectionSourceReport>,
+    /// The ground of each visible set the plan draws.
+    pub(crate) ground: crate::ground::GroundPlan,
 }
 
 /// Render targets for one output size. A second readback buffer is acquired
@@ -488,8 +492,10 @@ struct DeviceState {
     pipelines: Vec<(u64, PipelinePair)>,
     ao_pipelines: Option<AoPipelines>,
     bloom_pipelines: Option<crate::bloom::BloomPipelines>,
-    /// The gradient output composite, built for the first gradient.
+    /// The gradient and ground output composite, built for the first of them.
     scene_output: Option<crate::scene_output::SceneOutput>,
+    /// The ground bake's passes and textures, built for the first ground.
+    ground_baker: Option<crate::ground_bake::GroundBaker>,
     /// Last-used target set, keyed on (width, height).
     targets: Option<SizedTargets>,
 }
@@ -1000,8 +1006,43 @@ const FRAME_SECTION_PLANES: usize = 104;
 const FRAME_SECTION_TAIL: usize = FRAME_SECTION_PLANES + MAX_SECTION_PLANES * 4;
 const FRAME_POSITIONAL: usize = FRAME_SECTION_TAIL + 16;
 const FRAME_POSITIONAL_STRIDE: usize = 12;
-const FRAME_FLOATS: usize =
+const FRAME_GROUND: usize =
     FRAME_POSITIONAL + crate::MAX_POSITIONAL_LIGHTS * FRAME_POSITIONAL_STRIDE;
+const FRAME_FLOATS: usize = FRAME_GROUND + 8;
+
+/// The view's point and spot lights in world space: the rig's, then those
+/// derived from light sources.
+fn world_lights(
+    camera: CameraState,
+    options: &RenderOptions,
+    derived: &[crate::PositionalLight],
+) -> Vec<crate::PositionalLight> {
+    let to_world = camera.view.inverse();
+    let view_space = options.lighting.space != crate::LightingSpace::World;
+    options
+        .lighting
+        .positional
+        .iter()
+        .map(|light| {
+            if !view_space {
+                return *light;
+            }
+            crate::PositionalLight {
+                position: to_world
+                    .transform_point3(Vec3::from(light.position))
+                    .to_array(),
+                spot: light.spot.map(|cone| crate::SpotCone {
+                    direction: to_world
+                        .transform_vector3(Vec3::from(cone.direction))
+                        .to_array(),
+                    ..cone
+                }),
+                ..*light
+            }
+        })
+        .chain(derived.iter().copied())
+        .collect()
+}
 
 /// `derived` are the view's lights from light sources, in world space; they
 /// follow the rig's own point and spot lights.
@@ -1191,7 +1232,7 @@ fn draw_lines(pass: &mut wgpu::RenderPass<'_>, scene: &SceneBuffers, options: &R
     }
 }
 
-fn primitive_selected(
+pub(crate) fn primitive_selected(
     options: &RenderOptions,
     node_index: usize,
     mesh_index: usize,
@@ -1388,6 +1429,10 @@ fn create_pipeline_pair(
                         (
                             "ANISOTROPY_SHEEN",
                             f64::from(u32::from(features.anisotropy_sheen)),
+                        ),
+                        (
+                            "GROUND_OCCLUSION",
+                            f64::from(u32::from(features.ground_occlusion)),
                         ),
                     ],
                     ..Default::default()
@@ -2221,6 +2266,7 @@ impl DeviceState {
             ao_pipelines: None,
             bloom_pipelines: None,
             scene_output: None,
+            ground_baker: None,
             targets: None,
         })
     }
@@ -2607,6 +2653,7 @@ impl Renderer {
             open_chains,
             identity_object,
             sections: geometry.sources,
+            ground: crate::ground::GroundPlan::new(scene, [options]),
         })
     }
 
@@ -2626,7 +2673,8 @@ impl Renderer {
             | (u64::from(features.anisotropy_sheen) << 50)
             | (u64::from(emission.target) << 51)
             | (u64::from(emission.glow) << 52)
-            | (u64::from(emission.lift) << 53);
+            | (u64::from(emission.lift) << 53)
+            | (u64::from(features.ground_occlusion) << 54);
         if let Some(index) = self
             .state
             .pipelines
@@ -2756,7 +2804,8 @@ impl Renderer {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: DEPTH_FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            // The ground's output composite depth-tests its floor against it.
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });
         let ao_targets = ao_extent.map(|(ao_width, ao_height)| {
@@ -3011,10 +3060,62 @@ impl Renderer {
             }))
             || presentation.boundary.is_some()
             || presentation.open_chains.is_some();
+        let derived_lights = options.emitter_lights.map_or_else(Vec::new, |params| {
+            crate::emitter_lights::derive(
+                scene.emitters.iter().filter(|patch| {
+                    options.surfaces
+                        && primitive_selected(
+                            options,
+                            patch.node_index,
+                            patch.mesh_index,
+                            patch.primitive_index,
+                        )
+                }),
+                options.emitter_threshold,
+                params,
+                crate::MAX_POSITIONAL_LIGHTS
+                    - options
+                        .lighting
+                        .positional
+                        .len()
+                        .min(crate::MAX_POSITIONAL_LIGHTS),
+            )
+        });
+        let ground = options
+            .ground
+            .as_ref()
+            .zip(presentation.ground.bake(options));
+        let mut features = scene.features;
+        features.ground_occlusion = ground.is_some_and(|(ground, _)| ground.occlusion.is_some());
+        let ground_uniform = ground.and_then(|(ground, bake)| {
+            crate::ground::composite_uniform(
+                bake,
+                ground,
+                &camera,
+                camera_projection_kind(&options.camera) == Projection::Orthographic,
+                &world_lights(camera, options, &derived_lights),
+            )
+        });
+        if let Some((_, bake)) = ground {
+            let state = &mut self.state;
+            let baker = state
+                .ground_baker
+                .get_or_insert_with(|| crate::ground_bake::GroundBaker::new(&state.device));
+            let mut encoder =
+                state
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("ground bake"),
+                    });
+            if baker.bake(&state.device, &state.queue, &mut encoder, bake) {
+                state.queue.submit([encoder.finish()]);
+            }
+        }
         let pipeline_index =
-            self.ensure_pipelines(line_width_px(options), wireframe, scene.features, emission);
+            self.ensure_pipelines(line_width_px(options), wireframe, features, emission);
         self.state.select_environment(&options.lighting);
-        let output_flags = crate::scene_output::OutputFlags::of(options, emission.glow);
+        let output_flags =
+            crate::scene_output::OutputFlags::of(options, emission.glow, ground_uniform.is_some());
         if let Some(flags) = output_flags {
             let state = &mut self.state;
             let output = state.scene_output.get_or_insert_with(|| {
@@ -3047,6 +3148,13 @@ impl Renderer {
                     )),
                 );
             }
+            if let Some(data) = &ground_uniform {
+                state.queue.write_buffer(
+                    &output.uniform,
+                    (crate::scene_output::GRADIENT_FLOATS * 4) as u64,
+                    bytemuck::cast_slice(data),
+                );
+            }
         }
         let slot = self
             .state
@@ -3064,28 +3172,22 @@ impl Renderer {
             started,
         );
 
-        let derived_lights = options.emitter_lights.map_or_else(Vec::new, |params| {
-            crate::emitter_lights::derive(
-                scene.emitters.iter().filter(|patch| {
-                    options.surfaces
-                        && primitive_selected(
-                            options,
-                            patch.node_index,
-                            patch.mesh_index,
-                            patch.primitive_index,
-                        )
-                }),
-                options.emitter_threshold,
-                params,
-                crate::MAX_POSITIONAL_LIGHTS
-                    - options
-                        .lighting
-                        .positional
-                        .len()
-                        .min(crate::MAX_POSITIONAL_LIGHTS),
-            )
-        });
-        let frame_data = frame_uniform(camera, options, &derived_lights);
+        let mut frame_data = frame_uniform(camera, options, &derived_lights);
+        if let Some((ground, bake)) = ground
+            && let Some(occlusion) = ground.occlusion
+        {
+            let up = bake.basis.up;
+            frame_data[FRAME_GROUND..FRAME_FLOATS].copy_from_slice(&[
+                up[0] as f32,
+                up[1] as f32,
+                up[2] as f32,
+                bake.frame.floor as f32,
+                (f64::from(occlusion.falloff) * bake.frame.diagonal) as f32,
+                occlusion.strength,
+                occlusion.upward,
+                0.0,
+            ]);
+        }
         state
             .queue
             .write_buffer(&state.frame_buffer, 0, bytemuck::cast_slice(&frame_data));
@@ -3155,10 +3257,30 @@ impl Renderer {
                     },
                 ];
                 if let Some(output) = output {
-                    entries.push(wgpu::BindGroupEntry {
-                        binding: 8,
-                        resource: output.uniform.as_entire_binding(),
-                    });
+                    let (area, contact) = state
+                        .ground_baker
+                        .as_ref()
+                        .map_or((&state.empty_scene, &state.empty_scene), |baker| {
+                            baker.textures()
+                        });
+                    entries.extend([
+                        wgpu::BindGroupEntry {
+                            binding: 8,
+                            resource: output.uniform.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 9,
+                            resource: wgpu::BindingResource::TextureView(area),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 10,
+                            resource: wgpu::BindingResource::TextureView(contact),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 11,
+                            resource: wgpu::BindingResource::TextureView(&targets.depth_view),
+                        },
+                    ]);
                 }
                 state.device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("capture material resources"),
@@ -7100,7 +7222,7 @@ mod tests {
         // tail and leaves the tail where `shader.wgsl` declares it.
         assert_eq!(MAX_SECTION_PLANES, 8);
         assert_eq!(FRAME_SECTION_TAIL, 136);
-        assert_eq!(FRAME_FLOATS * 4, 800);
+        assert_eq!(FRAME_FLOATS * 4, 832);
         // The AO passes own the visibility exponent; the display pass applies 1.
         assert_eq!(data[FRAME_SECTION_TAIL + 8], 1.0);
         // No line colour override: a negative alpha keeps authored colours.
@@ -8855,6 +8977,425 @@ mod tests {
         let pipeline_sets = renderer.counters.pipeline_sets;
         renderer.ensure_ao_pipelines(0);
         assert_eq!(renderer.counters.pipeline_sets, pipeline_sets);
+    }
+
+    fn ground_options(ground: Option<crate::GroundOptions>, background: bool) -> RenderOptions {
+        let dark = [
+            ([0x19_u8, 0x19, 0x1c], 0.0_f32),
+            ([0x1d, 0x1e, 0x21], 0.3),
+            ([0x2b, 0x2c, 0x31], 0.78),
+            ([0x2f, 0x30, 0x35], 1.0),
+        ];
+        RenderOptions {
+            width: 240,
+            height: 160,
+            lines: false,
+            camera: RenderCamera::Fixed {
+                position: [4.0, 3.0, 5.0],
+                target: [0.0, -0.5, 0.0],
+                up: [0.0, 1.0, 0.0],
+                projection: CameraProjection::Perspective {
+                    vertical_field_of_view_deg: 45.0,
+                    zoom: 1.0,
+                },
+                clipping: None,
+            },
+            background_gradient: background.then(|| crate::BackgroundGradient {
+                angle: 180.0,
+                stops: dark
+                    .iter()
+                    .map(|(rgb, offset)| {
+                        let [r, g, b] = rgb.map(|channel: u8| f32::from(channel) / 255.0);
+                        ([r, g, b, 1.0], *offset)
+                    })
+                    .collect(),
+            }),
+            ground,
+            ..RenderOptions::default()
+        }
+    }
+
+    /// The viewer's floor without its occlusion, so the model keeps its pixels.
+    fn floor_only() -> crate::GroundOptions {
+        crate::GroundOptions {
+            occlusion: None,
+            ..crate::GroundOptions::default()
+        }
+    }
+
+    fn pixels(rendered: &Rendered) -> &[[u8; 4]] {
+        rendered.rgba.as_chunks::<4>().0
+    }
+
+    #[test]
+    fn the_ground_draws_under_the_model_and_fades_out_below_the_horizon() {
+        let mut renderer =
+            pollster::block_on(Renderer::new(wgpu::PowerPreference::HighPerformance)).expect("GPU");
+        let render = |renderer: &mut Renderer, options| {
+            render_test_scene(renderer, cube_with_edges(false), options)
+        };
+        let plain = render(&mut renderer, ground_options(None, true));
+        let coverage = render(&mut renderer, ground_options(None, false));
+        let shadowed = crate::GroundOptions {
+            light: None,
+            ..floor_only()
+        };
+        let grounded = render(&mut renderer, ground_options(Some(shadowed), true));
+        let width = plain.width as usize;
+        let (mut darker, mut floor) = (0, 0);
+        for (index, ((plain, grounded), covered)) in pixels(&plain)
+            .iter()
+            .zip(pixels(&grounded))
+            .zip(pixels(&coverage))
+            .enumerate()
+        {
+            if covered[3] == 255 {
+                assert_eq!(plain, grounded, "the model keeps pixel {index}");
+            } else if index / width < 20 {
+                // The top rows look over the floor's far edge.
+                assert_eq!(plain, grounded, "the sky keeps pixel {index}");
+            } else if covered[3] == 0 {
+                floor += 1;
+                darker += usize::from(plain[1] > grounded[1].saturating_add(4));
+                // One step of dither either way at most, where nothing shades.
+                assert!(grounded[1] <= plain[1].saturating_add(2), "pixel {index}");
+            }
+        }
+        assert!(
+            darker > 200 && darker < floor / 2,
+            "{darker} of {floor} floor pixels darken"
+        );
+
+        // The dark scheme's floor light brightens the floor beyond the shadow.
+        let lit = render(&mut renderer, ground_options(Some(floor_only()), true));
+        let corner = width * (plain.height as usize - 3) + 3;
+        assert!(pixels(&lit)[corner][2] > pixels(&plain)[corner][2]);
+
+        // Below the floor's plane the floor is faded out entirely.
+        let mut below = ground_options(Some(floor_only()), true);
+        let mut beneath = ground_options(None, true);
+        for options in [&mut below, &mut beneath] {
+            options.camera = RenderCamera::Fixed {
+                position: [4.0, -3.0, 5.0],
+                target: [0.0, 0.0, 0.0],
+                up: [0.0, 1.0, 0.0],
+                projection: CameraProjection::Perspective {
+                    vertical_field_of_view_deg: 45.0,
+                    zoom: 1.0,
+                },
+                clipping: None,
+            };
+        }
+        assert_eq!(
+            render(&mut renderer, below).rgba,
+            render(&mut renderer, beneath).rgba
+        );
+    }
+
+    /// The viewer's floor light, mixed over its backdrop in display sRGB and
+    /// handed to the linear frame by luminance, reproduced in f64 per pixel.
+    #[test]
+    fn the_floor_light_matches_the_viewers_composite_per_pixel() {
+        let mut renderer =
+            pollster::block_on(Renderer::new(wgpu::PowerPreference::HighPerformance)).expect("GPU");
+        let ground = crate::GroundOptions {
+            shadow: None,
+            contact: None,
+            ..floor_only()
+        };
+        let options = ground_options(Some(ground), true);
+        let scene = cube_with_edges(false);
+        let coverage = render_test_scene(
+            &mut renderer,
+            cube_with_edges(false),
+            ground_options(None, false),
+        );
+        let shown = render_test_scene(&mut renderer, cube_with_edges(false), options.clone());
+        let plan = crate::ground::GroundPlan::new(&scene, [&options]);
+        let bake = plan.bake(&options).expect("bake");
+        let (frame, basis) = (bake.frame, bake.basis);
+        let camera = camera_state(&scene, &options);
+        let inverse = (camera.projection * camera.view).inverse().as_dmat4();
+        let eye = camera.view.inverse().w_axis.truncate().as_dvec3();
+        let [across, along, up] = [basis.across, basis.along, basis.up].map(glam::DVec3::from);
+        let center = glam::DVec3::from(frame.center_point(&basis));
+        let fade = crate::ground::elevation_fade((eye - center).normalize().dot(up), 4.0);
+        let light = crate::GroundLight::default();
+        let sigma = 1.8 * frame.footprint.max(0.3 * frame.diagonal);
+        let lit = [0, 1, 2].map(|channel| f64::from(light.color[channel]));
+        let smoothstep = |low: f64, high: f64, value: f64| {
+            let t = ((value - low) / (high - low)).clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        };
+        let decode = |value: f64| {
+            if value <= 0.04045 {
+                value / 12.92
+            } else {
+                ((value + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        let encode = |value: f64| {
+            if value <= 0.003_130_8 {
+                value * 12.92
+            } else {
+                1.055 * value.powf(1.0 / 2.4) - 0.055
+            }
+        };
+        let luminance = |rgb: [f64; 3]| 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+        let stops = [
+            ([0x19, 0x19, 0x1c], 0.0),
+            ([0x1d, 0x1e, 0x21], 0.3),
+            ([0x2b, 0x2c, 0x31], 0.78),
+            ([0x2f, 0x30, 0x35], 1.0),
+        ];
+        let (width, height) = (f64::from(options.width), f64::from(options.height));
+        let mut compared = 0;
+        for (index, (shown, covered)) in pixels(&shown).iter().zip(pixels(&coverage)).enumerate() {
+            let (x, y) = (
+                (index % options.width as usize) as f64 + 0.5,
+                (index / options.width as usize) as f64 + 0.5,
+            );
+            let noise = (52.982_918_9 * (x * 0.067_110_56 + y * 0.005_837_15).fract()).fract();
+            let mut behind = [0.0; 3];
+            for (channel, value) in behind.iter_mut().enumerate() {
+                *value = f64::from(stops[0].0[channel]) / 255.0;
+                for pair in stops.windows(2) {
+                    let t = ((y / height - pair[0].1) / (pair[1].1 - pair[0].1)).clamp(0.0, 1.0);
+                    *value += (f64::from(pair[1].0[channel]) / 255.0 - *value) * t;
+                }
+                *value += (noise - 0.5) / 255.0;
+            }
+            let ndc = glam::DVec2::new(x / width * 2.0 - 1.0, 1.0 - y / height * 2.0);
+            let near = inverse.project_point3(ndc.extend(0.0));
+            let far = inverse.project_point3(ndc.extend(1.0));
+            let level = frame.floor + 0.00002 * frame.diagonal;
+            let t = (level - near.dot(up)) / (far - near).dot(up);
+            if covered[3] != 0 || !(0.0..=1.0).contains(&t) {
+                continue;
+            }
+            let point = near + (far - near) * t;
+            let local = point - center;
+            let coordinates = glam::DVec2::new(local.dot(across), local.dot(along));
+            let half = glam::DVec2::from(frame.half_extents);
+            let radius = half.x.min(half.y);
+            let outside = coordinates.abs() - half + radius;
+            let distance = (outside.max(glam::DVec2::ZERO).length()
+                + outside.x.max(outside.y).min(0.0)
+                - radius)
+                .max(0.0);
+            let facing = (eye - point).normalize().dot(up).abs();
+            let strength = f64::from(light.opacity)
+                * (-(distance / sigma).powi(2)).exp()
+                * fade
+                * smoothstep(0.08, 0.5, facing);
+            let target: [f64; 3] = std::array::from_fn(|channel| {
+                behind[channel]
+                    + (lit[channel] - behind[channel]) * strength
+                    + (noise - 0.5) / 255.0
+            });
+            let behind_linear = behind.map(decode);
+            let target_luminance = luminance(target.map(|value| decode(value.clamp(0.0, 1.0))));
+            let lit_linear = lit.map(decode);
+            let alpha = if target_luminance < luminance(behind_linear) {
+                (luminance(behind_linear) - target_luminance) / luminance(behind_linear).max(1e-5)
+            } else {
+                (target_luminance - luminance(behind_linear))
+                    / (luminance(lit_linear) - luminance(behind_linear)).max(1e-5)
+            }
+            .clamp(0.0, 1.0);
+            let color = if target_luminance < luminance(behind_linear) {
+                [0.0; 3]
+            } else {
+                lit_linear
+            };
+            for channel in 0..3 {
+                let linear =
+                    behind_linear[channel] + (color[channel] - behind_linear[channel]) * alpha;
+                let expected = encode(linear) * 255.0;
+                // One step of rounding, and f32 against f64 where a dim
+                // backdrop's luminance ratio amplifies it (1.06 measured).
+                assert!(
+                    (f64::from(shown[channel]) - expected).abs() <= 1.1,
+                    "pixel {index} channel {channel}: {} against {expected}",
+                    shown[channel]
+                );
+            }
+            compared += 1;
+        }
+        assert!(compared > 10_000, "{compared} floor pixels compared");
+    }
+
+    #[test]
+    fn the_ground_carries_its_own_coverage_over_transparency() {
+        let mut renderer =
+            pollster::block_on(Renderer::new(wgpu::PowerPreference::HighPerformance)).expect("GPU");
+        let plain = render_test_scene(
+            &mut renderer,
+            cube_with_edges(false),
+            ground_options(None, false),
+        );
+        let grounded = render_test_scene(
+            &mut renderer,
+            cube_with_edges(false),
+            ground_options(Some(floor_only()), false),
+        );
+        let width = plain.width as usize;
+        let mut covered = 0;
+        for (index, (plain, grounded)) in pixels(&plain).iter().zip(pixels(&grounded)).enumerate() {
+            if plain[3] == 255 {
+                assert_eq!(plain, grounded, "the model keeps pixel {index}");
+            } else if index / width < 20 {
+                assert_eq!(grounded[3], 0, "the sky stays transparent at {index}");
+            }
+            covered += usize::from(grounded[3] > plain[3]);
+        }
+        assert!(covered > 1000, "the floor's layers cover {covered} pixels");
+    }
+
+    #[test]
+    fn ground_occlusion_darkens_the_model_near_its_floor_only() {
+        let mut renderer =
+            pollster::block_on(Renderer::new(wgpu::PowerPreference::HighPerformance)).expect("GPU");
+        let mut options = ground_options(Some(floor_only()), false);
+        options.ao = None;
+        let plain = render_test_scene(&mut renderer, cube_with_edges(false), options.clone());
+        options.ground = Some(crate::GroundOptions::default());
+        let occluded = render_test_scene(&mut renderer, cube_with_edges(false), options);
+        let (mut darker, mut brighter) = (0, 0);
+        for (plain, occluded) in pixels(&plain).iter().zip(pixels(&occluded)) {
+            if plain[3] == 255 {
+                darker += usize::from(occluded[1] + 1 < plain[1]);
+                brighter += usize::from(occluded[1] > plain[1]);
+            }
+        }
+        assert!(darker > 300, "{darker} model pixels darken near the floor");
+        assert_eq!(brighter, 0);
+    }
+
+    #[test]
+    fn the_ground_pools_point_and_spot_light_on_the_floor() {
+        let mut renderer =
+            pollster::block_on(Renderer::new(wgpu::PowerPreference::HighPerformance)).expect("GPU");
+        let pooled = crate::GroundOptions {
+            pool: Some(crate::GroundPool::default()),
+            ..floor_only()
+        };
+        // No point or spot light: nothing pools.
+        assert_eq!(
+            render_test_scene(
+                &mut renderer,
+                cube_with_edges(false),
+                ground_options(Some(pooled), true)
+            )
+            .rgba,
+            render_test_scene(
+                &mut renderer,
+                cube_with_edges(false),
+                ground_options(Some(floor_only()), true)
+            )
+            .rgba,
+        );
+        let mut brighter = [0; 2];
+        for (slot, space) in [crate::LightingSpace::World, crate::LightingSpace::View]
+            .into_iter()
+            .enumerate()
+        {
+            let lit = |ground| {
+                let mut options = ground_options(Some(ground), true);
+                options.lighting.space = space;
+                let position = if space == crate::LightingSpace::World {
+                    [1.6, -0.6, 1.6]
+                } else {
+                    let camera = camera_state(&cube_with_edges(false), &options);
+                    camera
+                        .view
+                        .transform_point3(Vec3::new(1.6, -0.6, 1.6))
+                        .to_array()
+                };
+                options.lighting.positional = vec![
+                    crate::PositionalLight {
+                        position,
+                        color: [1.0, 0.8, 0.5],
+                        intensity: 4.0,
+                        spot: None,
+                    },
+                    crate::PositionalLight {
+                        position: [0.0, 0.0, 0.0],
+                        color: [1.0; 3],
+                        intensity: 4.0,
+                        spot: Some(crate::SpotCone {
+                            direction: [0.0, 1.0, 0.0],
+                            angle_degrees: 30.0,
+                            penumbra: 0.5,
+                        }),
+                    },
+                ];
+                options
+            };
+            let plain = render_test_scene(&mut renderer, cube_with_edges(false), lit(floor_only()));
+            let pooled = render_test_scene(&mut renderer, cube_with_edges(false), lit(pooled));
+            for (plain, pooled) in pixels(&plain).iter().zip(pixels(&pooled)) {
+                assert!(pooled[0] >= plain[0]);
+                brighter[slot] += usize::from(pooled[0] > plain[0] + 3);
+            }
+        }
+        assert!(brighter[0] > 500, "{brighter:?}");
+        assert_eq!(
+            brighter[0], brighter[1],
+            "view-space lights pool where world-space ones do"
+        );
+    }
+
+    #[test]
+    fn a_ground_plan_bakes_once_per_visible_set_and_skips_sets_that_cast_nothing() {
+        let scene = cube_with_edges(false);
+        let ground = Some(crate::GroundOptions::default());
+        let all = RenderOptions {
+            ground,
+            ..RenderOptions::default()
+        };
+        let cube = RenderOptions {
+            visible_primitives: Some(vec![crate::PrimitiveRef {
+                node_index: 0,
+                mesh_index: 0,
+                primitive_index: 0,
+            }]),
+            ..all.clone()
+        };
+        let edges = RenderOptions {
+            visible_primitives: Some(vec![crate::PrimitiveRef {
+                node_index: 0,
+                mesh_index: 0,
+                primitive_index: 1,
+            }]),
+            ..all.clone()
+        };
+        let plain = RenderOptions::default();
+        let plan = crate::ground::GroundPlan::new(&scene, [&all, &all, &cube, &edges, &plain]);
+        let (first, second) = (
+            plan.bake(&all).expect("all"),
+            plan.bake(&cube).expect("cube"),
+        );
+        assert_ne!(first.id, second.id, "a visible set bakes on its own");
+        assert_eq!(first.caster, second.caster);
+        assert!(
+            plan.find(&edges).is_some() && plan.bake(&edges).is_none(),
+            "lines cast nothing"
+        );
+        let unground = crate::ground::GroundPlan::new(&scene, [&plain]);
+        assert!(
+            unground.find(&plain).is_none(),
+            "a view without a ground bakes nothing"
+        );
+        let hidden = RenderOptions {
+            surfaces: false,
+            ..all
+        };
+        assert!(
+            crate::ground::GroundPlan::new(&scene, [&hidden])
+                .bake(&hidden)
+                .is_none()
+        );
     }
 
     /// musl starts every process at a 128 KiB default and never lowers it, so

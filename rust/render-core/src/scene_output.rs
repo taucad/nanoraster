@@ -1,4 +1,5 @@
-//! The output composite for a gradient background (`scene_output.wgsl`). It
+//! The output composite for a gradient background or a ground
+//! (`scene_output.wgsl`). It
 //! compiles from its own module, built for the first request that needs it,
 //! so every other request keeps its module, pipelines and bytes.
 
@@ -11,21 +12,29 @@ pub(crate) struct OutputFlags {
     pub(crate) gradient: bool,
     /// The light sources' glow over the background.
     pub(crate) glow: bool,
+    /// The ground's floor composite and light pool.
+    pub(crate) ground: bool,
 }
 
 impl OutputFlags {
     /// The flags a view needs, or `None` while `fs_output` alone serves it.
-    pub(crate) fn of(options: &RenderOptions, glow: bool) -> Option<Self> {
-        options.background_gradient.is_some().then_some(Self {
-            gradient: true,
+    pub(crate) fn of(options: &RenderOptions, glow: bool, ground: bool) -> Option<Self> {
+        let gradient = options.background_gradient.is_some();
+        (gradient || ground).then_some(Self {
+            gradient,
             glow,
+            ground,
         })
     }
 }
 
 /// Floats in the `SceneOutput` uniform: the gradient line, eight stop colours
 /// and eight offsets.
-pub(crate) const UNIFORM_FLOATS: usize = 4 + 4 * MAX_GRADIENT_STOPS + MAX_GRADIENT_STOPS;
+pub(crate) const GRADIENT_FLOATS: usize = 4 + 4 * MAX_GRADIENT_STOPS + MAX_GRADIENT_STOPS;
+/// Then the ground: the inverse view-projection, nine vectors and the pool lights.
+pub(crate) const UNIFORM_FLOATS: usize = GRADIENT_FLOATS + 16 + 4 * 9 + 3 * 4 * POOL_LIGHTS;
+/// Most lights the floor pool takes, as the viewer's `emission.lights.maxLights`.
+pub(crate) const POOL_LIGHTS: usize = 4;
 
 pub(crate) struct SceneOutput {
     module: wgpu::ShaderModule,
@@ -57,6 +66,22 @@ impl SceneOutput {
             },
             count: None,
         });
+        let texture = |binding, sample_type| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type,
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let filterable = wgpu::TextureSampleType::Float { filterable: true };
+        entries.extend([
+            texture(9, filterable),
+            texture(10, filterable),
+            texture(11, wgpu::TextureSampleType::Depth),
+        ]);
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("scene output"),
             entries: &entries,
@@ -100,6 +125,7 @@ impl SceneOutput {
             let constants = [
                 ("OUTPUT_GRADIENT", f64::from(u8::from(flags.gradient))),
                 ("OUTPUT_GLOW", f64::from(u8::from(flags.glow))),
+                ("OUTPUT_GROUND", f64::from(u8::from(flags.ground))),
             ];
             let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("scene output composite"),
@@ -169,8 +195,8 @@ pub(crate) fn uniform(
     gradient: &BackgroundGradient,
     width: u32,
     height: u32,
-) -> [f32; UNIFORM_FLOATS] {
-    let mut data = [0f32; UNIFORM_FLOATS];
+) -> [f32; GRADIENT_FLOATS] {
+    let mut data = [0f32; GRADIENT_FLOATS];
     let (sin, cos) = sin_cos_degrees(f64::from(gradient.angle));
     // CSS: 0deg points up, 90deg right; image rows run down.
     let direction = (sin, -cos);
@@ -205,7 +231,7 @@ mod tests {
         }
     }
 
-    fn parameter(data: &[f32; UNIFORM_FLOATS], x: f32, y: f32) -> f32 {
+    fn parameter(data: &[f32; GRADIENT_FLOATS], x: f32, y: f32) -> f32 {
         x * data[0] + y * data[1] + data[2]
     }
 
@@ -239,15 +265,24 @@ mod tests {
     }
 
     #[test]
-    fn only_a_gradient_needs_the_scene_output() {
+    fn only_a_gradient_or_a_ground_needs_the_scene_output() {
         let mut options = RenderOptions::default();
-        assert_eq!(OutputFlags::of(&options, true), None);
+        assert_eq!(OutputFlags::of(&options, true, false), None);
+        assert_eq!(
+            OutputFlags::of(&options, false, true),
+            Some(OutputFlags {
+                gradient: false,
+                glow: false,
+                ground: true,
+            })
+        );
         options.background_gradient = Some(gradient(180.0));
         assert_eq!(
-            OutputFlags::of(&options, true),
+            OutputFlags::of(&options, true, false),
             Some(OutputFlags {
                 gradient: true,
-                glow: true
+                glow: true,
+                ground: false,
             })
         );
     }

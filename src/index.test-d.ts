@@ -667,6 +667,31 @@ void renderImages(glb, {
   views: [{ id: 'front' }],
 });
 void renderImages(glb, { format: 'png', bloom: false, views: [{ id: 'front' }] });
+const grounded = {
+  format: 'png',
+  ground: { color: '#1B2230', shadow: { opacity: 0.5, gamma: 1 }, light: false, pool: { strength: 0.12 } },
+} as const satisfies ImageOptions;
+expectTypeOf(grounded.ground).toExtend<ImageOptions['ground']>();
+expectTypeOf<ImageOptions['ground']>().toEqualTypeOf<boolean | renderModule.RenderGround | undefined>();
+expectTypeOf<renderModule.RenderGround['pool']>().toEqualTypeOf<
+  boolean | renderModule.RenderGroundPool | undefined
+>();
+void ({ format: 'png', ground: true } as const satisfies ImageOptions);
+// @ts-expect-error ground takes a boolean or an object
+void ({ format: 'png', ground: 'dark' } as const satisfies ImageOptions);
+void renderImages(glb, {
+  format: 'png',
+  ground: {
+    shadow: {
+      opacity: 0.5,
+      // @ts-expect-error deep unknown ground part keys are rejected by generic calls
+      blur: 1,
+    },
+    // @ts-expect-error deep unknown ground keys are rejected by generic calls
+    scheme: 'dark',
+  },
+  views: [{ id: 'front' }],
+});
 const backdrop = {
   format: 'png',
   background: {

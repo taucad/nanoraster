@@ -317,6 +317,108 @@ export type RenderBloom = {
 };
 
 /**
+ * The Tau viewer's grounded floor under the visible surfaces: a soft area
+ * shadow, a contact seam, a floor light and ground occlusion, with an
+ * optional pool of light from point and spot lights. The shadow is baked once
+ * per visible set, and the floor fades out as the camera nears its plane.
+ * Defaults are the viewer's dark colour scheme. `ground: true` takes them all.
+ *
+ * @public
+ */
+export type RenderGround = {
+  /** Shadow and seam colour; its alpha scales both. @default '#000000' */
+  readonly color?: RenderColor;
+  /** The soft shadow of an overhead area light. @default on */
+  readonly shadow?: boolean | RenderGroundShadow;
+  /** The seam where the part meets the floor. @default on */
+  readonly contact?: boolean | RenderGroundContact;
+  /** A glow on the floor around the footprint. @default on */
+  readonly light?: boolean | RenderGroundLight;
+  /** Darkening of the model's surfaces near the floor. @default on */
+  readonly occlusion?: boolean | RenderGroundOcclusion;
+  /** Light from point and spot lights pooled on the floor. @default off */
+  readonly pool?: boolean | RenderGroundPool;
+  /** Diagonals from the world origin's level within which a part stands on it, from 0 to 1. @default 0.002 */
+  readonly grounded?: number;
+  /** Diagonals above the origin's level up to which it stays the floor, from 0 to 10. @default 0.5 */
+  readonly floating?: number;
+  /** Degrees of camera elevation either side of the floor over which it fades, from 0.1 to 90. @default 4 */
+  readonly horizonFade?: number;
+};
+
+/**
+ * The ground's area shadow.
+ *
+ * @public
+ */
+export type RenderGroundShadow = {
+  /** From 0 to 1. @default 0.9 */
+  readonly opacity?: number;
+  /** Exponent on the shadow's coverage, from 0.1 to 10; below 1 darkens the penumbra. @default 0.75 */
+  readonly gamma?: number;
+};
+
+/**
+ * The ground's contact seam.
+ *
+ * @public
+ */
+export type RenderGroundContact = {
+  /** From 0 to 1. @default 0.95 */
+  readonly opacity?: number;
+};
+
+/**
+ * The ground's floor light: a Gaussian glow outside the footprint.
+ *
+ * @public
+ */
+export type RenderGroundLight = {
+  /** Its alpha scales the opacity. @default '#E6EAF5' */
+  readonly color?: RenderColor;
+  /** From 0 to 1. @default 0.12 */
+  readonly opacity?: number;
+  /** Width in footprint half-diagonals, from 0.01 to 100. @default 1.8 */
+  readonly falloff?: number;
+  /** The width's floor in diagonals, from 0 to 10. @default 0.3 */
+  readonly minFalloff?: number;
+  /** Widths the floor reaches past the footprint, from 0 to 10. @default 3.3 */
+  readonly extent?: number;
+};
+
+/**
+ * The ground's occlusion of the model:
+ * `1 − strength × exp(−height / falloff) × mix(upward, 1, downward)` on
+ * indirect light, and 60% of it on the directional lights.
+ *
+ * @public
+ */
+export type RenderGroundOcclusion = {
+  /** Occlusion at the floor for a downward face, from 0 to 1. @default 0.3 */
+  readonly strength?: number;
+  /** Falloff height in diagonals, from 0.001 to 10. @default 0.05 */
+  readonly falloff?: number;
+  /** The share an upward face takes, from 0 to 1. @default 0.45 */
+  readonly upward?: number;
+};
+
+/**
+ * The ground's pool of light: per channel,
+ * `strength × (1 − exp(−exposure × irradiance))` from the first four point
+ * and spot lights, the rig's then those derived from light sources.
+ *
+ * @public
+ */
+export type RenderGroundPool = {
+  /** From 0 to 100. @default 0.25 */
+  readonly exposure?: number;
+  /** From 0 to 4. @default 0.35 */
+  readonly strength?: number;
+  /** Half side of its square in diagonals, from 0.01 to 10. @default 1.2 */
+  readonly extent?: number;
+};
+
+/**
  * An sRGB colour: `#RRGGBB`, `#RRGGBBAA`, or normalized straight-alpha RGBA.
  *
  * @public
@@ -625,6 +727,8 @@ type RenderImageSharedOptions = {
   readonly emitters?: RenderEmitters;
   /** Glow around light sources: `true` for the Tau viewer's values, or overrides. @default off */
   readonly bloom?: boolean | RenderBloom;
+  /** The Tau viewer's floor under the model: `true` for its dark scheme, or overrides. @default off */
+  readonly ground?: boolean | RenderGround;
   /**
    * Display transform from scene radiance to output colour, matching the three.js
    * operators: `'neutral'` (Khronos PBR Neutral), `'aces'` (ACES
@@ -862,6 +966,18 @@ type StrictEmitters<Emitters> = Emitters extends RenderEmitters
     }
   : Emitters;
 
+type StrictPart<Value, Part> = Value extends Part ? NoExtraKeys<Value, Part> : Value;
+
+type StrictGround<Ground> = Ground extends RenderGround
+  ? NoExtraKeys<Ground, RenderGround> & {
+      readonly shadow?: StrictPart<Ground['shadow'], RenderGroundShadow>;
+      readonly contact?: StrictPart<Ground['contact'], RenderGroundContact>;
+      readonly light?: StrictPart<Ground['light'], RenderGroundLight>;
+      readonly occlusion?: StrictPart<Ground['occlusion'], RenderGroundOcclusion>;
+      readonly pool?: StrictPart<Ground['pool'], RenderGroundPool>;
+    }
+  : Ground;
+
 type StrictLighting<Lighting> = Lighting extends RenderLightingRig
   ? NoExtraKeys<Lighting, RenderLightingRig> & {
       readonly lights?: Lighting['lights'] extends readonly RenderLight[]
@@ -953,6 +1069,7 @@ export type StrictRenderImagesOptions<Options extends RenderImagesOptions> = NoE
   readonly bloom?: Options['bloom'] extends RenderBloom
     ? NoExtraKeys<Options['bloom'], RenderBloom>
     : Options['bloom'];
+  readonly ground?: StrictGround<Options['ground']>;
   readonly background?: Options['background'] extends RenderGradient
     ? NoExtraKeys<Options['background'], RenderGradient> & {
         readonly stops: StrictItems<Options['background']['stops'], RenderGradientStop>;
@@ -985,6 +1102,7 @@ const singularKeys = new Set([
   'toneMapping',
   'emitters',
   'bloom',
+  'ground',
 ]);
 
 const pluralKeys = new Set([
@@ -1007,6 +1125,7 @@ const pluralKeys = new Set([
   'toneMapping',
   'emitters',
   'bloom',
+  'ground',
   'timings',
   'views',
 ]);
@@ -1060,6 +1179,19 @@ const emitterLightsKeys = new Set(['gain', 'maxLights', 'patchDirectionality']);
 const bloomKeys = new Set(['strength', 'radius']);
 
 const gradientKeys = new Set(['kind', 'angle', 'stops']);
+
+/** Each ground part's keys and inclusive bounds, as render-core admits them. */
+const groundParts = {
+  shadow: { opacity: [0, 1], gamma: [0.1, 10] },
+  contact: { opacity: [0, 1] },
+  light: { color: undefined, opacity: [0, 1], falloff: [0.01, 100], minFalloff: [0, 10], extent: [0, 10] },
+  occlusion: { strength: [0, 1], falloff: [0.001, 10], upward: [0, 1] },
+  pool: { exposure: [0, 100], strength: [0, 4], extent: [0.01, 10] },
+} as const;
+
+const groundRanges = { grounded: [0, 1], floating: [0, 10], horizonFade: [0.1, 90] } as const;
+
+const groundKeys = new Set(['color', ...Object.keys(groundParts), ...Object.keys(groundRanges)]);
 
 const gradientStopKeys = new Set(['offset', 'color']);
 
@@ -1752,6 +1884,26 @@ const validateEmission = (emitters: unknown, bloom: unknown): void => {
   assertOptionalRange(bloom, 'bloom.radius', renderImageBloomRadiusRange);
 };
 
+const validateGround = (ground: unknown): void => {
+  if (ground === undefined || typeof ground === 'boolean') return;
+  if (!isRecord(ground)) throw new TypeError('ground must be a boolean or an object');
+  assertKnownKeys(ground, groundKeys, 'ground');
+  for (const [key, bounds] of Object.entries(groundRanges))
+    assertOptionalRange(ground, `ground.${key}`, bounds);
+  if (ground['color'] !== undefined) validateBackground(ground['color'], 'ground.color');
+  for (const [part, fields] of Object.entries(groundParts)) {
+    const value = ground[part];
+    const name = `ground.${part}`;
+    if (value === undefined || typeof value === 'boolean') continue;
+    if (!isRecord(value)) throw new TypeError(`${name} must be a boolean or an object`);
+    assertKnownKeys(value, new Set(Object.keys(fields)), name);
+    for (const [key, bounds] of Object.entries(fields)) {
+      if (bounds !== undefined) assertOptionalRange(value, `${name}.${key}`, bounds);
+      else if (value[key] !== undefined) validateBackground(value[key], `${name}.${key}`);
+    }
+  }
+};
+
 const validateAo = (ao: unknown): void => {
   if (ao === undefined) return;
   if (!isRecord(ao)) throw new TypeError('ao must be an object');
@@ -1936,6 +2088,7 @@ const validateCameraCommon = (options: CameraCommonOptions, annotated: boolean):
   validateLighting(options.lighting);
   validateAo(options.ao);
   validateEmission(options.emitters, options.bloom);
+  validateGround(options.ground);
   assertOptionalEnum(options.toneMapping, 'toneMapping', ['neutral', 'aces', 'linear', 'none']);
   validatePresentation(options);
 };
@@ -1952,6 +2105,15 @@ const normalizedBackground = (background: RenderImageOptions['background']): unk
         stops: background.stops.map((stop) => ({ offset: stop.offset, color: normalizedColor(stop.color) })),
       }
     : normalizedColor(background);
+
+const normalizedGround = (ground: RenderImageOptions['ground']): unknown => {
+  if (typeof ground !== 'object') return ground;
+  const light =
+    typeof ground.light === 'object'
+      ? { ...ground.light, color: normalizedColor(ground.light.color) }
+      : ground.light;
+  return { ...ground, color: normalizedColor(ground.color), light };
+};
 
 /**
  * Validate and serialize one request for render-core.
@@ -1993,6 +2155,7 @@ export const toImageRequestJson = (options: RenderImageOptions): string => {
     toneMapping: options.toneMapping,
     emitters: options.emitters,
     bloom: options.bloom,
+    ground: normalizedGround(options.ground),
   });
 };
 
@@ -2099,6 +2262,7 @@ export const toImagesRequestJson = (options: RenderImagesOptions): string => {
     toneMapping: options.toneMapping,
     emitters: options.emitters,
     bloom: options.bloom,
+    ground: normalizedGround(options.ground),
     timings: options.timings,
     views: normalizedViews,
   });
