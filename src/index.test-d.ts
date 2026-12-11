@@ -40,6 +40,7 @@ expectTypeOf<keyof RenderModule>().toEqualTypeOf<
   | 'renderImageLightColorRange'
   | 'renderImageMarginRange'
   | 'renderImageMaxEnvironmentCards'
+  | 'renderImageMaxGradientStops'
   | 'renderImageMaxLights'
   | 'renderImageMaxPositionalLights'
   | 'renderImageMaxSections'
@@ -666,6 +667,51 @@ void renderImages(glb, {
   views: [{ id: 'front' }],
 });
 void renderImages(glb, { format: 'png', bloom: false, views: [{ id: 'front' }] });
+const backdrop = {
+  format: 'png',
+  background: {
+    kind: 'linear',
+    stops: [
+      { offset: 0, color: '#19191C' },
+      { offset: 0.3, color: [0.11, 0.12, 0.13, 1] },
+      { offset: 1, color: '#2F3035' },
+    ],
+  },
+} as const satisfies ImageOptions;
+expectTypeOf(backdrop.background).toExtend<renderModule.RenderGradient>();
+expectTypeOf<ImageOptions['background']>().toEqualTypeOf<
+  renderModule.RenderColor | renderModule.RenderGradient | undefined
+>();
+expectTypeOf<renderModule.RenderGradientStop['color']>().toEqualTypeOf<renderModule.RenderColor>();
+expectTypeOf<ImageOptions['lineColor']>().toEqualTypeOf<renderModule.RenderColor | undefined>();
+const oneStop = { kind: 'linear', stops: [{ offset: 0, color: '#000000' }] } as const;
+// @ts-expect-error a gradient needs at least two stops
+void ({ format: 'png', background: oneStop } as const satisfies ImageOptions);
+void renderImages(glb, {
+  format: 'png',
+  background: {
+    kind: 'linear',
+    // @ts-expect-error deep unknown gradient keys are rejected by generic calls
+    repeat: true,
+    stops: [
+      { offset: 0, color: '#000000' },
+      { offset: 1, color: '#FFFFFF' },
+    ],
+  },
+  views: [{ id: 'front' }],
+});
+void renderImages(glb, {
+  format: 'png',
+  background: {
+    kind: 'linear',
+    stops: [
+      { offset: 0, color: '#000000' },
+      // @ts-expect-error deep unknown stop keys are rejected by generic calls
+      { offset: 1, color: '#FFFFFF', hint: 0.5 },
+    ],
+  },
+  views: [{ id: 'front' }],
+});
 const derivedLights = {
   format: 'png',
   emitters: { lights: { gain: 30, maxLights: 4, patchDirectionality: 0.35 } },
