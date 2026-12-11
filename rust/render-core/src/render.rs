@@ -9332,11 +9332,11 @@ mod tests {
 
     /// The viewer draws its floor as an overlay after FXAA and the edges,
     /// depth-tested against the surfaces: its contact shadow darkens the
-    /// outer half of the strokes along the part's floor-side silhouette (and,
-    /// where the surfaces' edge bias puts them behind it, their lowest
-    /// pixels), and nothing higher up the part.
+    /// outer half of the strokes along the part's floor-side silhouette and
+    /// nothing higher up the part, and it covers whatever surface lies behind
+    /// it.
     #[test]
-    fn the_floor_draws_over_the_edges_and_the_lowest_surface_pixels() {
+    fn the_floor_draws_over_the_edges_and_the_surfaces_behind_it() {
         let mut renderer =
             pollster::block_on(Renderer::new(wgpu::PowerPreference::HighPerformance)).expect("GPU");
         let mut options = ground_options(None, true);
@@ -9384,6 +9384,33 @@ mod tests {
         assert!(
             strokes_darkened > 50,
             "{strokes_darkened} stroke pixels under the contact shadow"
+        );
+
+        // The floor is depth-tested against the surfaces, not drawn under
+        // them: a part sunk through its floor (resting on the origin within
+        // `grounded`, cut at mid-height) loses the covered pixels below it.
+        let mut options = ground_options(None, true);
+        let level = render_test_scene(&mut renderer, cube_with_edges(false), options.clone());
+        options.ground = Some(crate::GroundOptions {
+            light: None,
+            grounded: 1.0,
+            ..floor_only()
+        });
+        let sunk = render_test_scene(&mut renderer, cube_with_edges(false), options);
+        let (mut covered, mut darkened) = (0, 0);
+        for ((level, sunk), coverage) in pixels(&level)
+            .iter()
+            .zip(pixels(&sunk))
+            .zip(pixels(&coverage))
+        {
+            if coverage[3] == 255 {
+                covered += 1;
+                darkened += usize::from(sunk[1].saturating_add(4) < level[1]);
+            }
+        }
+        assert!(
+            darkened > 100 && darkened < covered / 2,
+            "{darkened} of {covered} model pixels lie under the floor"
         );
         renderer.destroy();
     }
