@@ -23,9 +23,12 @@ export type { RenderedImageFile } from '#image-file.js';
 export { directionFromOrbit, orbitFromDirection } from '#options.js';
 export {
   renderImageAmbientRange,
+  renderImageBloomRadiusRange,
+  renderImageBloomStrengthRange,
   renderImageAnnotatedMinDimension,
   renderImageBackgroundPattern,
   renderImageDimensionRange,
+  renderImageEmitterThresholdRange,
   renderImageEnvironmentCardFeatherRange,
   renderImageEnvironmentCardRoundnessRange,
   renderImageEnvironmentCardSizeRange,
@@ -71,6 +74,8 @@ export type {
   RenderLighting,
   RenderLightingRig,
   RenderAmbientOcclusion,
+  RenderBloom,
+  RenderEmitters,
   RenderPrimitiveReference,
   RenderSectionPlane,
   RenderSections,

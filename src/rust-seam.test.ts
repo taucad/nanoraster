@@ -10,7 +10,14 @@ import { resolve } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 import type { RenderImageOptions } from '#options.js';
-import { directionFromOrbit, renderImageMaxSections, toImageRequestJson } from '#options.js';
+import {
+  directionFromOrbit,
+  renderImageBloomRadiusRange,
+  renderImageBloomStrengthRange,
+  renderImageEmitterThresholdRange,
+  renderImageMaxSections,
+  toImageRequestJson,
+} from '#options.js';
 
 const root = resolve(import.meta.dirname, '..');
 const read = (path: string): string => readFileSync(resolve(root, path), 'utf8');
@@ -53,6 +60,30 @@ describe('TypeScript mirrors of render-core rules', () => {
     );
     expect(renderImageMaxSections).toBe(Number(limit));
     expect(renderImageMaxSections).toBe(8);
+  });
+
+  it('pins the light-source and bloom ranges and defaults to render-core', () => {
+    const range = (name: string): readonly number[] =>
+      capture(
+        renderCoreOptions,
+        new RegExp(`const ${name}: std::ops::RangeInclusive<f32> = ([^;]+);`, 'u'),
+        name,
+      )
+        .split('..=')
+        .map(Number);
+    expect(range('EMITTER_THRESHOLD_RANGE')).toEqual([...renderImageEmitterThresholdRange]);
+    expect(range('BLOOM_STRENGTH_RANGE')).toEqual([...renderImageBloomStrengthRange]);
+    expect(range('BLOOM_RADIUS_RANGE')).toEqual([...renderImageBloomRadiusRange]);
+    const threshold = capture(
+      renderCoreLib,
+      /pub const DEFAULT_EMITTER_THRESHOLD: f32 = ([\d.]+);/u,
+      'threshold',
+    );
+    expect(optionsSource).toContain(`@default ${threshold} */`);
+    const bloom = capture(renderCoreLib, /impl Default for Bloom \{[^}]*Self \{([^}]*)\}/u, 'Bloom::default');
+    expect(bloom.replaceAll(/\s+/gu, ' ').trim()).toBe('strength: 0.8, radius: 0.4,');
+    expect(optionsSource).toContain('`BloomNode` strength, from 0 to 3. @default 0.8 */');
+    expect(optionsSource).toContain('the widest. @default 0.4 */');
   });
 
   it('emits render-core world messages verbatim for the same inputs', () => {

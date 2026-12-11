@@ -10,6 +10,7 @@
 
 #[cfg(feature = "bench")]
 mod bench;
+mod bloom;
 mod capture_overlay;
 mod driver;
 mod encode;
@@ -350,6 +351,31 @@ pub enum ToneMapping {
     None,
 }
 
+/// Selective bloom of light sources: a port of three.js r184's `BloomNode`
+/// (luminosity high pass, five-level separable Gaussian chain, weighted
+/// composite) over the light sources' emission alone, screen-blended over the
+/// finished frame as the Tau viewer adds its glow. Defaults are the viewer's.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Bloom {
+    /// `BloomNode` strength.
+    pub strength: f32,
+    /// `BloomNode` radius: how far the five blur levels' weights lean toward the widest.
+    pub radius: f32,
+}
+
+impl Default for Bloom {
+    fn default() -> Self {
+        Self {
+            strength: 0.8,
+            radius: 0.4,
+        }
+    }
+}
+
+/// The Tau viewer's light-source threshold: a material is a light source when
+/// the peak channel of its emissive colour times its emissive strength reaches it.
+pub const DEFAULT_EMITTER_THRESHOLD: f32 = 0.6;
+
 /// Maximum number of simultaneous retained-half-space planes. Eight, so an
 /// axis-aligned box crop (six faces) still has two planes spare; the limit is
 /// the `Frame` uniform's plane array, not the shader's clipping arithmetic.
@@ -446,6 +472,12 @@ pub struct RenderOptions {
     pub ao: Option<AmbientOcclusion>,
     /// Display transform; defaults to Khronos PBR Neutral.
     pub tone_mapping: ToneMapping,
+    /// Light-source threshold on a material's peak emissive channel times its
+    /// emissive strength; defaults to [`DEFAULT_EMITTER_THRESHOLD`]. AO keeps
+    /// the emitted share of a light source's pixels, and only light sources bloom.
+    pub emitter_threshold: f32,
+    /// Selective bloom of light sources; `None` draws none.
+    pub bloom: Option<Bloom>,
     /// Caller +X/+Y/+Z basis vectors expressed in glTF world coordinates.
     pub world_axes: [[f32; 3]; 3],
 }
@@ -469,6 +501,8 @@ impl Default for RenderOptions {
             lighting: ResolvedLighting::studio(),
             ao: Some(AmbientOcclusion::default()),
             tone_mapping: ToneMapping::Neutral,
+            emitter_threshold: DEFAULT_EMITTER_THRESHOLD,
+            bloom: None,
             world_axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
         }
     }
@@ -609,6 +643,7 @@ fn validate_options(options: &RenderOptions) -> Result<(), RenderError> {
         ));
     }
     options.ao.as_ref().map_or(Ok(()), options::validate_ao)?;
+    options::validate_emission(options.emitter_threshold, options.bloom.as_ref())?;
     if let Some(primitives) = &options.visible_primitives {
         let mut seen = std::collections::HashSet::with_capacity(primitives.len());
         if let Some(duplicate) = primitives
@@ -1504,6 +1539,21 @@ mod tests {
             .is_err()
         );
         assert!(validate_options(&RenderOptions::default()).is_ok());
+        for options in [
+            RenderOptions {
+                emitter_threshold: -1.0,
+                ..RenderOptions::default()
+            },
+            RenderOptions {
+                bloom: Some(Bloom {
+                    strength: f32::INFINITY,
+                    ..Bloom::default()
+                }),
+                ..RenderOptions::default()
+            },
+        ] {
+            assert!(validate_options(&options).is_err());
+        }
         assert!(
             validate_options(&RenderOptions {
                 sections: Some(Sections {

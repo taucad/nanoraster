@@ -22,9 +22,12 @@ expectTypeOf<keyof RenderModule>().toEqualTypeOf<
   | 'directionFromOrbit'
   | 'renderImage'
   | 'renderImageAmbientRange'
+  | 'renderImageBloomRadiusRange'
+  | 'renderImageBloomStrengthRange'
   | 'renderImageAnnotatedMinDimension'
   | 'renderImageBackgroundPattern'
   | 'renderImageDimensionRange'
+  | 'renderImageEmitterThresholdRange'
   | 'renderImageEnvironmentCardFeatherRange'
   | 'renderImageEnvironmentCardRoundnessRange'
   | 'renderImageEnvironmentCardSizeRange'
@@ -633,6 +636,32 @@ void renderImages(glb, {
   },
   views: [{ id: 'front' }],
 });
+const glowing = {
+  format: 'png',
+  emitters: { threshold: 0.6 },
+  bloom: { strength: 0.8, radius: 0.4 },
+} as const satisfies ImageOptions;
+expectTypeOf(glowing.bloom).toExtend<ImageOptions['bloom']>();
+expectTypeOf<ImageOptions['bloom']>().toEqualTypeOf<boolean | renderModule.RenderBloom | undefined>();
+expectTypeOf<renderModule.RenderEmitters['threshold']>().toEqualTypeOf<number | undefined>();
+void ({ format: 'png', bloom: true } as const satisfies ImageOptions);
+// @ts-expect-error bloom takes a boolean or an object
+void ({ format: 'png', bloom: 'on' } as const satisfies ImageOptions);
+void renderImages(glb, {
+  format: 'png',
+  bloom: {
+    strength: 1,
+    // @ts-expect-error deep unknown bloom keys are rejected by generic calls
+    threshold: 0,
+  },
+  emitters: {
+    threshold: 1,
+    // @ts-expect-error deep unknown emitter keys are rejected by generic calls
+    gain: 30,
+  },
+  views: [{ id: 'front' }],
+});
+void renderImages(glb, { format: 'png', bloom: false, views: [{ id: 'front' }] });
 const toneMapped = { format: 'png', toneMapping: 'aces' } as const satisfies ImageOptions;
 expectTypeOf(toneMapped.toneMapping).toExtend<ImageOptions['toneMapping']>();
 expectTypeOf<ImagesOptions['toneMapping']>().toEqualTypeOf<

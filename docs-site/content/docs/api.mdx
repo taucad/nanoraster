@@ -450,6 +450,20 @@ unchanged. See [AO defaults and output limits](guides/light-the-subject#ambient-
   caption="RenderAmbientOcclusion properties"
 />
 
+### `RenderEmitters`
+
+What counts as a light source. AO spares a source's emission, and only
+sources bloom.
+
+<auto-type-table path="./props.ts" name="RenderEmitters" caption="RenderEmitters properties" />
+
+### `RenderBloom`
+
+`true` takes the Tau viewer's values. No pass runs without a visible light
+source.
+
+<auto-type-table path="./props.ts" name="RenderBloom" caption="RenderBloom properties" />
+
 ### `StrictRenderImagesOptions`
 
 The exact parameter type of [`renderImages`](#renderimages) and
@@ -726,8 +740,7 @@ try {
 ## Constants
 
 Every bound and pattern that the validator applies, as the exact runtime
-values. Import them instead of restating values, so caller-side checks cannot
-drift.
+values; the table describes each range. Import them so caller-side checks cannot drift.
 
 | Export                                     | Runtime value                             | Unit or syntax              | Affected field                 |
 | ------------------------------------------ | ----------------------------------------- | --------------------------- | ------------------------------ |
@@ -754,6 +767,9 @@ drift.
 | `renderImageLightColorRange`               | `readonly [0, 32]`                        | linear radiance per channel | `lighting.lights[].color`      |
 | `renderImageAmbientRange`                  | `readonly [0, 4]`                         | diffuse multiplier          | `lighting.ambient`             |
 | `renderImageExposureRange`                 | `readonly [0.01, 16]`                     | linear multiplier           | `lighting.exposure`            |
+| `renderImageEmitterThresholdRange`         | `readonly [0, 65504]`                     | linear radiance             | `emitters.threshold`           |
+| `renderImageBloomStrengthRange`            | `readonly [0, 3]`                         | linear multiplier           | `bloom.strength`               |
+| `renderImageBloomRadiusRange`              | `readonly [0, 1]`                         | blur-level weighting        | `bloom.radius`                 |
 
 ```typescript
 import { renderImageDimensionRange } from 'nanoraster';
@@ -765,23 +781,13 @@ const clamp = (value: number): number => Math.min(Math.max(value, min), max);
 
 ### `renderImageDimensionRange`
 
-Inclusive bounds for both image dimensions.
-
 ### `renderImageMarginRange`
-
-Inclusive minimum fitted-margin bounds.
 
 ### `renderImageVerticalFieldOfViewRange`
 
-Inclusive vertical perspective field-of-view bounds.
-
 ### `renderImageZoomRange`
 
-Inclusive perspective and orthographic magnification bounds.
-
 ### `renderImageLineWidthRange`
-
-Inclusive authored-edge line-width bounds.
 
 ### `renderImageAnnotatedMinDimension`
 
@@ -822,27 +828,15 @@ The card cap for one analytic environment.
 
 ### `renderImageRigExtentRange`
 
-Bounds for headlamp offsets.
-
 ### `renderImageRadianceRange`
-
-Bounds for linear radiance: card radiance and surround values.
 
 ### `renderImageEnvironmentCardSizeRange`
 
-Bounds for a card's width and height in degrees.
-
 ### `renderImageEnvironmentCardFeatherRange`
-
-Bounds for a card's feather in degrees.
 
 ### `renderImageEnvironmentCardRoundnessRange`
 
-Bounds for a card's roundness.
-
 ### `renderImageEnvironmentIntensityRange`
-
-Bounds for the environment radiance multiplier.
 
 ### `renderImageMaxSections`
 
@@ -850,12 +844,12 @@ The simultaneous retained-half-space plane cap for one request.
 
 ### `renderImageLightColorRange`
 
-Inclusive per-channel bounds for a light's radiance.
-
 ### `renderImageAmbientRange`
-
-Inclusive bounds for the rig's flat ambient multiplier.
 
 ### `renderImageExposureRange`
 
-Inclusive bounds for the pre-tone-map exposure multiplier.
+### `renderImageEmitterThresholdRange`
+
+### `renderImageBloomStrengthRange`
+
+### `renderImageBloomRadiusRange`

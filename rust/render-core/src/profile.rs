@@ -56,6 +56,12 @@ pub(super) fn ledger(t: &SizedTargets) -> Value {
     if let Some(composite) = &t.composite_view {
         textures.push(texture("composite HDR", composite));
     }
+    if let Some(emission) = &t.emission_view {
+        textures.push(texture("light-source emission", emission));
+    }
+    if let Some(bloom) = &t.bloom {
+        textures.extend(bloom.views().map(|view| texture("bloom", view)));
+    }
     // Destructure rather than pick fields, so an AO target added later cannot
     // be left out of the ledger without this failing to compile.
     if let Some(AoTargets {

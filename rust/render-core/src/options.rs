@@ -2,7 +2,7 @@
 
 use crate::encode::ImageFormat;
 use crate::{
-    AmbientOcclusion, AnalyticEnvironment, CameraProjection, ClipPlanes, EnvironmentCard,
+    AmbientOcclusion, AnalyticEnvironment, Bloom, CameraProjection, ClipPlanes, EnvironmentCard,
     EnvironmentSource, EnvironmentSurround, Headlamp, LightingSpace, MAX_ENVIRONMENT_CARDS,
     MAX_LIGHTS, MAX_SECTION_PLANES, PrimitiveRef, RenderCamera, RenderError, RenderOptions,
     ResolvedLight, ResolvedLighting, SectionPlane, Sections, ToneMapping,
@@ -230,6 +230,85 @@ pub struct AoRequest {
     resolution_scale: Option<f32>,
 }
 
+/// Wire shape for `emitters`: what counts as a light source.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EmittersRequest {
+    #[serde(default, deserialize_with = "present_number")]
+    threshold: Option<f32>,
+}
+
+/// Wire shape for `bloom`: `true` or `false`, or an object of overrides.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BloomObjectRequest {
+    #[serde(default, deserialize_with = "present_number")]
+    strength: Option<f32>,
+    #[serde(default, deserialize_with = "present_number")]
+    radius: Option<f32>,
+}
+
+/// `bloom`: a boolean switch or an object, which switches it on.
+#[derive(Debug)]
+pub enum BloomRequest {
+    Switch(bool),
+    Object(BloomObjectRequest),
+}
+
+impl<'de> Deserialize<'de> for BloomRequest {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        if let serde_json::Value::Bool(enabled) = value {
+            return Ok(Self::Switch(enabled));
+        }
+        BloomObjectRequest::deserialize(value)
+            .map(Self::Object)
+            .map_err(de::Error::custom)
+    }
+}
+
+const EMITTER_THRESHOLD_RANGE: std::ops::RangeInclusive<f32> = 0.0..=65504.0;
+const BLOOM_STRENGTH_RANGE: std::ops::RangeInclusive<f32> = 0.0..=3.0;
+const BLOOM_RADIUS_RANGE: std::ops::RangeInclusive<f32> = 0.0..=1.0;
+
+/// The one light-source and bloom admission rule, shared by request
+/// resolution and `RenderOptions` validation.
+pub(crate) fn validate_emission(threshold: f32, bloom: Option<&Bloom>) -> Result<(), RenderError> {
+    let mut checks = vec![("emitters.threshold", threshold, EMITTER_THRESHOLD_RANGE)];
+    if let Some(bloom) = bloom {
+        checks.push(("bloom.strength", bloom.strength, BLOOM_STRENGTH_RANGE));
+        checks.push(("bloom.radius", bloom.radius, BLOOM_RADIUS_RANGE));
+    }
+    for (name, value, range) in checks {
+        if !value.is_finite() || !range.contains(&value) {
+            return Err(RenderError::Parse(format!("{name} outside {range:?}")));
+        }
+    }
+    Ok(())
+}
+
+fn resolve_emission(
+    emitters: Option<&EmittersRequest>,
+    bloom: Option<&BloomRequest>,
+) -> Result<(f32, Option<Bloom>), RenderError> {
+    let threshold = emitters
+        .and_then(|emitters| emitters.threshold)
+        .unwrap_or(crate::DEFAULT_EMITTER_THRESHOLD);
+    let bloom = match bloom {
+        None | Some(BloomRequest::Switch(false)) => None,
+        Some(BloomRequest::Switch(true)) => Some(Bloom::default()),
+        Some(BloomRequest::Object(object)) => {
+            let fallback = Bloom::default();
+            Some(Bloom {
+                strength: object.strength.unwrap_or(fallback.strength),
+                radius: object.radius.unwrap_or(fallback.radius),
+            })
+        }
+    };
+    validate_emission(threshold, bloom.as_ref())?;
+    Ok((threshold, bloom))
+}
+
 const AO_RADIUS_PIXELS_RANGE: std::ops::RangeInclusive<f32> = 1.0..=128.0;
 const AO_INTENSITY_RANGE: std::ops::RangeInclusive<f32> = 0.0..=8.0;
 const AO_DISTANCE_FALLOFF_RANGE: std::ops::RangeInclusive<f32> = 0.01..=1.0;
@@ -284,6 +363,13 @@ pub(crate) fn validate_ao(ao: &AmbientOcclusion) -> Result<(), RenderError> {
 
 fn present_number<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<f32>, D::Error> {
     f32::deserialize(deserializer).map(Some)
+}
+
+/// A present field, so an explicit `null` is rejected rather than read as absent.
+fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
 }
 
 fn present_ao<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<AoRequest>, D::Error> {
@@ -406,6 +492,10 @@ pub struct RenderRequest {
     #[serde(default, deserialize_with = "present_ao")]
     pub ao: Option<AoRequest>,
     pub tone_mapping: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    pub emitters: Option<EmittersRequest>,
+    #[serde(default, deserialize_with = "present")]
+    pub bloom: Option<BloomRequest>,
 }
 
 /// Wire shape for one identified camera in a batch: camera identity plus
@@ -445,6 +535,10 @@ pub struct RenderImagesRequest {
     #[serde(default, deserialize_with = "present_ao")]
     pub ao: Option<AoRequest>,
     pub tone_mapping: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    pub emitters: Option<EmittersRequest>,
+    #[serde(default, deserialize_with = "present")]
+    pub bloom: Option<BloomRequest>,
     pub timings: Option<bool>,
     pub views: Vec<RenderImageViewRequest>,
 }
@@ -511,6 +605,8 @@ struct CommonRequest<'a> {
     lighting: Option<&'a LightingRequest>,
     ao: Option<&'a AoRequest>,
     tone_mapping: Option<&'a str>,
+    emitters: Option<&'a EmittersRequest>,
+    bloom: Option<&'a BloomRequest>,
 }
 
 impl RenderRequest {
@@ -553,6 +649,8 @@ impl RenderRequest {
             lighting: self.lighting.as_ref(),
             ao: self.ao.as_ref(),
             tone_mapping: self.tone_mapping.as_deref(),
+            emitters: self.emitters.as_ref(),
+            bloom: self.bloom.as_ref(),
         }
     }
 }
@@ -666,6 +764,8 @@ impl RenderImagesRequest {
             lighting: self.lighting.as_ref(),
             ao: self.ao.as_ref(),
             tone_mapping: self.tone_mapping.as_deref(),
+            emitters: self.emitters.as_ref(),
+            bloom: self.bloom.as_ref(),
         }
     }
 }
@@ -861,6 +961,7 @@ fn resolve_common(
         })
         .transpose()?;
 
+    let (emitter_threshold, bloom) = resolve_emission(request.emitters, request.bloom)?;
     Ok((
         RenderOptions {
             width,
@@ -878,6 +979,8 @@ fn resolve_common(
             lighting,
             ao,
             tone_mapping,
+            emitter_threshold,
+            bloom,
             world_axes: world.axes,
             ..defaults
         },
@@ -1617,6 +1720,57 @@ mod tests {
             .resolve()
             .expect("disabled AO");
         assert_eq!(disabled.ao.expect("runtime controls").intensity, 0.0);
+    }
+
+    #[test]
+    fn emitters_and_bloom_resolve_defaults_overrides_and_reject_bad_values() {
+        let resolve =
+            |json: &str| RenderRequest::from_json(json).and_then(|request| request.resolve());
+        let (plain, _) = resolve(r#"{"format":"raw"}"#).expect("defaults");
+        assert_eq!(plain.emitter_threshold, 0.6);
+        assert_eq!(plain.bloom, None);
+        for off in [
+            r#"{"format":"raw","bloom":false}"#,
+            r#"{"format":"raw","emitters":{}}"#,
+        ] {
+            assert_eq!(resolve(off).expect("off").0.bloom, None);
+        }
+        let (on, _) = resolve(r#"{"format":"raw","bloom":true}"#).expect("viewer bloom");
+        assert_eq!(
+            on.bloom,
+            Some(Bloom {
+                strength: 0.8,
+                radius: 0.4
+            })
+        );
+        let (batch, _, _, _) = RenderImagesRequest::from_json(
+            r#"{"format":"raw","emitters":{"threshold":2},"bloom":{"radius":1},"views":[{"id":"a"}]}"#,
+        )
+        .and_then(|request| request.resolve())
+        .expect("batch overrides");
+        assert_eq!(batch.emitter_threshold, 2.0);
+        assert_eq!(
+            batch.bloom,
+            Some(Bloom {
+                strength: 0.8,
+                radius: 1.0
+            })
+        );
+        for invalid in [
+            r#"{"format":"raw","emitters":null}"#,
+            r#"{"format":"raw","bloom":null}"#,
+            r#"{"format":"raw","bloom":1}"#,
+            r#"{"format":"raw","bloom":{"glow":1}}"#,
+            r#"{"format":"raw","bloom":{"strength":null}}"#,
+            r#"{"format":"raw","bloom":{"strength":4}}"#,
+            r#"{"format":"raw","bloom":{"radius":-0.1}}"#,
+            r#"{"format":"raw","emitters":{"threshold":-1}}"#,
+            r#"{"format":"raw","emitters":{"threshold":70000}}"#,
+            r#"{"format":"raw","emitters":{"lights":true}}"#,
+        ] {
+            assert!(resolve(invalid).is_err(), "{invalid}");
+        }
+        assert!(validate_emission(f32::NAN, None).is_err());
     }
 
     #[test]
