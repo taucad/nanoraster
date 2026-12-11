@@ -735,6 +735,7 @@ mod tests {
         );
         assert!(resolve_frame(([0.0; 3], [0.0, 0.0, 1.0]), &Z_UP, 0.002, 0.5).is_none());
         assert!(resolve_frame(([f64::NAN; 3], [1.0; 3]), &Z_UP, 0.002, 0.5).is_none());
+        assert!(resolve_frame(([f64::NEG_INFINITY; 3], [1.0; 3]), &Z_UP, 0.002, 0.5).is_none());
         assert_eq!(near.center_point(&Z_UP), [0.5, 0.5, 0.0]);
         assert_eq!(Frame::contact_steps(), [0.006, 0.0024000000000000002]);
     }
@@ -789,11 +790,8 @@ mod tests {
         let large = sheet(200);
         assert_eq!(large.triangles(), 80_000);
         let simplified = simplify(large.clone(), &Z_UP, 0.0, 0.01);
-        assert!(
-            (4_000..=CASTER_TRIANGLE_BUDGET).contains(&simplified.triangles()),
-            "{}",
-            simplified.triangles()
-        );
+        let count = simplified.triangles();
+        assert!((4_000..=CASTER_TRIANGLE_BUDGET).contains(&count), "{count}");
         let (low, high) = simplified.bounds();
         let (source_low, source_high) = large.bounds();
         for axis in 0..3 {

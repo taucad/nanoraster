@@ -9127,20 +9127,8 @@ mod tests {
             let t = ((value - low) / (high - low)).clamp(0.0, 1.0);
             t * t * (3.0 - 2.0 * t)
         };
-        let decode = |value: f64| {
-            if value <= 0.04045 {
-                value / 12.92
-            } else {
-                ((value + 0.055) / 1.055).powf(2.4)
-            }
-        };
-        let encode = |value: f64| {
-            if value <= 0.003_130_8 {
-                value * 12.92
-            } else {
-                1.055 * value.powf(1.0 / 2.4) - 0.055
-            }
-        };
+        let decode = |value: f64| srgb_to_linear(value as f32);
+        let encode = |value: f64| f64::from(crate::section::linear_to_srgb(value as f32));
         let luminance = |rgb: [f64; 3]| 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
         let stops = [
             ([0x19, 0x19, 0x1c], 0.0),
@@ -9214,11 +9202,8 @@ mod tests {
                 let expected = encode(linear) * 255.0;
                 // One step of rounding, and f32 against f64 where a dim
                 // backdrop's luminance ratio amplifies it (1.06 measured).
-                assert!(
-                    (f64::from(shown[channel]) - expected).abs() <= 1.1,
-                    "pixel {index} channel {channel}: {} against {expected}",
-                    shown[channel]
-                );
+                let error = (f64::from(shown[channel]) - expected).abs();
+                assert!(error <= 1.1, "pixel {index} channel {channel}: {error}");
             }
             compared += 1;
         }
@@ -9396,6 +9381,69 @@ mod tests {
                 .bake(&hidden)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn the_ground_keeps_mirrored_winding_skips_flat_casters_and_fades_by_projection() {
+        let options = RenderOptions {
+            ground: Some(crate::GroundOptions::default()),
+            ..RenderOptions::default()
+        };
+        // The cube is centred on the origin: a face's winding faces out when
+        // its normal points away from the origin.
+        let outward = |caster: &crate::ground::Caster| -> Vec<bool> {
+            let point = |index: u32| {
+                let at = index as usize * 3;
+                Vec3::from_slice(&caster.positions[at..at + 3])
+            };
+            caster
+                .indices
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .map(|[a, b, c]| {
+                    let (a, b, c) = (point(*a), point(*b), point(*c));
+                    (b - a).cross(c - a).dot(a + b + c) > 0.0
+                })
+                .collect()
+        };
+        let plain = crate::ground::merge(&cube_scene(), &options);
+        let mut mirrored = cube_scene();
+        mirrored.instances[0].model = Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0));
+        assert_eq!(
+            outward(&crate::ground::merge(&mirrored, &options)),
+            outward(&plain)
+        );
+        let mut flat = cube_scene();
+        flat.instances[0].model = Mat4::from_scale(Vec3::ZERO);
+        assert!(crate::ground::prepare(&flat, &options).is_none());
+
+        let scene = cube_scene();
+        let bake = crate::ground::prepare(&scene, &options).expect("bake");
+        let ground = crate::GroundOptions::default();
+        let centre = Vec3::from(bake.frame.center_point(&bake.basis).map(|v| v as f32));
+        let up = Vec3::from(bake.basis.up.map(|v| v as f32));
+        let looking = |forward: Vec3| CameraState {
+            projection: Mat4::IDENTITY,
+            view: glam::camera::rh::view::look_to_mat4(
+                centre + up * 10.0,
+                forward,
+                forward.any_orthonormal_vector(),
+            ),
+            forward,
+            target_depth: 1.0,
+        };
+        let uniform = |camera: &CameraState, orthographic: bool| {
+            crate::ground::composite_uniform(&bake, &ground, camera, orthographic, &[]).is_some()
+        };
+        // An orthographic camera fades by its own axis, wherever it stands.
+        assert!(uniform(&looking(-up), true));
+        assert!(!uniform(&looking(up), true));
+        // A perspective camera standing on the shadow's centre sees it.
+        let mut on_centre = looking(-up);
+        on_centre.view =
+            glam::camera::rh::view::look_to_mat4(centre, -up, up.any_orthonormal_vector());
+        assert!(uniform(&on_centre, false));
     }
 
     /// musl starts every process at a 128 KiB default and never lowers it, so
