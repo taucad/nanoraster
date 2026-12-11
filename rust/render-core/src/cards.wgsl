@@ -128,7 +128,9 @@ fn fs_cards(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
             let offset = vec2<f32>(f32(corner & 1u), f32(corner >> 1u)) * 0.5 - 0.25;
             sum += analytic_radiance(normalize(face_direction((texel + offset - 1.0) / (level.size - 2.0), face)));
         }
-        return vec4<f32>(sum * 0.25, 0.0, 0.0, 1.0);
+        // The map is half float: a surround and overlapping cards that add
+        // past its largest finite value saturate there rather than overflow.
+        return vec4<f32>(min(sum * 0.25, 65504.0), 0.0, 0.0, 1.0);
     }
     if (level.roughness < 0.001) { return vec4<f32>(source_radiance(n), 0.0, 0.0, 1.0); }
     let up = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 0.0, 1.0), abs(n.z) < 0.999);

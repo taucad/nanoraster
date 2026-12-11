@@ -5090,6 +5090,45 @@ mod tests {
         let brighter = render_test_scene(&mut renderer, matte(), environment_only(overhead, 2.0));
         assert!(luminance(&brighter, 48, 18) > top);
 
+        // Cards facing the subject that add past the half-float maximum
+        // saturate there: they light it as cards summing to exactly 65,504.
+        let stacked = |radiances: &[f32]| {
+            crate::EnvironmentSource::Analytic(crate::AnalyticEnvironment {
+                surround: crate::EnvironmentSurround {
+                    zenith: 4096.0,
+                    horizon: 4096.0,
+                    nadir: 4096.0,
+                },
+                cards: radiances
+                    .iter()
+                    .map(|&radiance| crate::EnvironmentCard {
+                        direction: [0.0, 0.0, 1.0],
+                        size: [170.0, 170.0],
+                        radiance,
+                        roundness: 0.0,
+                        feather_degrees: 0.0,
+                        roll_degrees: 0.0,
+                    })
+                    .collect(),
+            })
+        };
+        let mut exact = vec![4096.0; 14];
+        exact.push(4064.0);
+        let scale = 1.0 / 65504.0;
+        let saturated = render_test_scene(
+            &mut renderer,
+            matte(),
+            environment_only(stacked(&[4096.0; 16]), scale),
+        );
+        let limit = render_test_scene(
+            &mut renderer,
+            matte(),
+            environment_only(stacked(&exact), scale),
+        );
+        let (centre, clamped) = (luminance(&limit, 48, 48), luminance(&saturated, 48, 48));
+        assert!(centre > 120, "{centre}");
+        assert!(clamped.abs_diff(centre) <= 6, "{clamped} vs {centre}");
+
         // A surround alone grades by elevation: a bright zenith over a black
         // nadir lights the top, the reverse lights the bottom.
         let graded = |zenith, nadir| {

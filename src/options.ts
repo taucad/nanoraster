@@ -60,7 +60,11 @@ export type RenderEnvironmentCard = {
    * the half extents are `tan(size / 2)`.
    */
   readonly size: readonly [widthDegrees: number, heightDegrees: number];
-  /** Linear radiance the card adds, within `renderImageRadianceRange`. */
+  /**
+   * Linear radiance the card adds, within `renderImageRadianceRange`. The
+   * surround and overlapping cards saturate at 65,504, the half-float
+   * maximum, before `intensity` applies.
+   */
   readonly radiance: number;
   /**
    * Corner radius as a fraction of the smaller half extent, within
