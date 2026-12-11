@@ -6440,8 +6440,8 @@ mod tests {
             if flat[..3] != [255, 0, 0] {
                 continue;
             }
-            for channel in 0..3 {
-                let error = f64::from(shown[channel]) - expected(index / width, channel);
+            for (channel, value) in shown[..3].iter().enumerate() {
+                let error = f64::from(*value) - expected(index / width, channel);
                 // Half a step of dither, half a step of rounding.
                 assert!(error.abs() <= 1.1, "{index}/{channel}: {error}");
                 dithered += usize::from(error.abs() > 0.5);
