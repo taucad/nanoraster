@@ -13,6 +13,7 @@ import type { RenderImageOptions } from '#options.js';
 import {
   directionFromOrbit,
   renderImageBloomRadiusRange,
+  renderImageMaxGradientStops,
   renderImageEmitterLightGainRange,
   renderImageMaxPositionalLights,
   renderImagePositionalLightIntensityRange,
@@ -64,6 +65,12 @@ describe('TypeScript mirrors of render-core rules', () => {
     );
     expect(renderImageMaxSections).toBe(Number(limit));
     expect(renderImageMaxSections).toBe(8);
+  });
+
+  it('pins the gradient stop limit to render-core', () => {
+    expect(
+      Number(capture(renderCoreLib, /pub const MAX_GRADIENT_STOPS: usize = (\d+);/u, 'MAX_GRADIENT_STOPS')),
+    ).toBe(renderImageMaxGradientStops);
   });
 
   it('pins the light-source and bloom ranges and defaults to render-core', () => {

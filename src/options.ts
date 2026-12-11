@@ -317,6 +317,41 @@ export type RenderBloom = {
 };
 
 /**
+ * An sRGB colour: `#RRGGBB`, `#RRGGBBAA`, or normalized straight-alpha RGBA.
+ *
+ * @public
+ */
+export type RenderColor = readonly [number, number, number, number] | string;
+
+/**
+ * One colour stop of a {@link RenderGradient}.
+ *
+ * @public
+ */
+export type RenderGradientStop = {
+  /** Position on the gradient line, from 0 to 1, at least the previous stop's. */
+  readonly offset: number;
+  /** Colour from this offset on. */
+  readonly color: RenderColor;
+};
+
+/**
+ * A linear gradient behind the whole image, as CSS `linear-gradient` draws
+ * it and the Tau viewer draws its backdrop: stops blend in sRGB with
+ * premultiplied alpha, and half an 8-bit step of fixed dither hides banding.
+ *
+ * @public
+ */
+export type RenderGradient = {
+  /** The gradient's shape; only `'linear'`. */
+  readonly kind: 'linear';
+  /** Direction of the gradient line in degrees, as CSS measures it: 180 runs top to bottom. @default 180 */
+  readonly angle?: number;
+  /** Two to `renderImageMaxGradientStops` stops. */
+  readonly stops: readonly [RenderGradientStop, RenderGradientStop, ...RenderGradientStop[]];
+};
+
+/**
  * Screen-space ambient occlusion for contact shadows in opaque geometry: the
  * three.js GTAO estimator with an edge-aware denoise, configured like the Tau
  * viewer by default. Enabled by default; use intensity 0 to skip its render
@@ -559,13 +594,13 @@ type RenderImageSharedOptions = {
    */
   readonly sections?: RenderSections;
   /**
-   * Transparent by default; otherwise `#RRGGBB`, `#RRGGBBAA`, or normalized sRGB straight-alpha RGBA. The image is
-   * blended onto it in sRGB, as a browser shows the transparent image over that colour.
+   * Transparent by default; otherwise a colour or a gradient. The image is
+   * blended onto it in sRGB, as a browser shows the transparent image over it.
    * @default transparent
    */
-  readonly background?: readonly [number, number, number, number] | string;
-  /** Replace every authored line colour; `#RRGGBB`, `#RRGGBBAA`, or normalized sRGB straight-alpha RGBA. @default authored colours */
-  readonly lineColor?: readonly [number, number, number, number] | string;
+  readonly background?: RenderColor | RenderGradient;
+  /** Replace every authored line colour. @default authored colours */
+  readonly lineColor?: RenderColor;
   /** Draw the bottom-right camera-aware XYZ indicator and front-on depth marker. @default false */
   readonly axes?: boolean;
   /**
@@ -918,6 +953,11 @@ export type StrictRenderImagesOptions<Options extends RenderImagesOptions> = NoE
   readonly bloom?: Options['bloom'] extends RenderBloom
     ? NoExtraKeys<Options['bloom'], RenderBloom>
     : Options['bloom'];
+  readonly background?: Options['background'] extends RenderGradient
+    ? NoExtraKeys<Options['background'], RenderGradient> & {
+        readonly stops: StrictItems<Options['background']['stops'], RenderGradientStop>;
+      }
+    : Options['background'];
   readonly visiblePrimitives?: StrictVisiblePrimitives<Options['visiblePrimitives']>;
   readonly sections?: StrictSections<Options['sections']>;
   readonly world?: StrictWorld<Options['world']>;
@@ -1019,6 +1059,10 @@ const emitterLightsKeys = new Set(['gain', 'maxLights', 'patchDirectionality']);
 
 const bloomKeys = new Set(['strength', 'radius']);
 
+const gradientKeys = new Set(['kind', 'angle', 'stops']);
+
+const gradientStopKeys = new Set(['offset', 'color']);
+
 const aoKeys = new Set([
   'radiusPixels',
   'intensity',
@@ -1050,6 +1094,9 @@ const worldAxes: readonly RenderWorldAxis[] = ['+x', '-x', '+y', '-y', '+z', '-z
 
 /** Inclusive bounds for `emitters.threshold`, the peak emissive channel times strength. @public */
 export const renderImageEmitterThresholdRange = [0, 65504] as const;
+
+/** Most stops a background gradient takes. @public */
+export const renderImageMaxGradientStops = 8;
 
 /** Inclusive bounds for `bloom.strength`. @public */
 export const renderImageBloomStrengthRange = [0, 3] as const;
@@ -1818,7 +1865,30 @@ const validateAnnotatedDimensions = (options: CameraCommonOptions, annotated: bo
   }
 };
 
+const validateGradient = (gradient: Record<string, unknown>): void => {
+  assertKnownKeys(gradient, gradientKeys, 'background');
+  if (gradient['kind'] !== 'linear') throw new TypeError('background.kind must be linear');
+  if (gradient['angle'] !== undefined) assertFinite(gradient['angle'], 'background.angle');
+  const stops = gradient['stops'];
+  if (!isUnknownArray(stops) || stops.length < 2 || stops.length > renderImageMaxGradientStops) {
+    throw new TypeError(`background.stops must contain between 2 and ${renderImageMaxGradientStops} stops`);
+  }
+  let previous = 0;
+  for (const [index, stop] of stops.entries()) {
+    const name = `background.stops[${index}]`;
+    if (!isRecord(stop)) throw new TypeError(`${name} must be an object`);
+    assertKnownKeys(stop, gradientStopKeys, name);
+    assertRange(stop['offset'], `${name}.offset`, [previous, 1]);
+    validateBackground(stop['color'] ?? null, `${name}.color`);
+    previous = stop['offset'] as number;
+  }
+};
+
 const validateBackground = (background: unknown, name = 'background'): void => {
+  if (name === 'background' && isRecord(background)) {
+    validateGradient(background);
+    return;
+  }
   if (typeof background === 'string') {
     parseHexColor(background, name);
     return;
@@ -1869,10 +1939,18 @@ const validateCameraCommon = (options: CameraCommonOptions, annotated: boolean):
   validatePresentation(options);
 };
 
-const normalizedBackground = (
-  background: RenderImageOptions['background'],
+const normalizedColor = (
+  color: RenderColor | undefined,
 ): readonly [number, number, number, number] | undefined =>
-  typeof background === 'string' ? parseHexColor(background) : background;
+  typeof color === 'string' ? parseHexColor(color) : color;
+
+const normalizedBackground = (background: RenderImageOptions['background']): unknown =>
+  typeof background === 'object' && 'kind' in background
+    ? {
+        ...background,
+        stops: background.stops.map((stop) => ({ offset: stop.offset, color: normalizedColor(stop.color) })),
+      }
+    : normalizedColor(background);
 
 /**
  * Validate and serialize one request for render-core.
@@ -1905,7 +1983,7 @@ export const toImageRequestJson = (options: RenderImageOptions): string => {
     visiblePrimitives: options.visiblePrimitives,
     sections: options.sections,
     background: normalizedBackground(options.background),
-    lineColor: normalizedBackground(options.lineColor),
+    lineColor: normalizedColor(options.lineColor),
     label: options.label,
     axes: options.axes,
     scaleBar: options.scaleBar,
@@ -2012,7 +2090,7 @@ export const toImagesRequestJson = (options: RenderImagesOptions): string => {
     visiblePrimitives: options.visiblePrimitives,
     sections: options.sections,
     background: normalizedBackground(options.background),
-    lineColor: normalizedBackground(options.lineColor),
+    lineColor: normalizedColor(options.lineColor),
     axes: options.axes,
     scaleBar: options.scaleBar,
     lighting: options.lighting,

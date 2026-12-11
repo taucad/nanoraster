@@ -2,11 +2,11 @@
 
 use crate::encode::ImageFormat;
 use crate::{
-    AmbientOcclusion, AnalyticEnvironment, BackgroundGradient, Bloom, CameraProjection, ClipPlanes, EmitterLights,
-    EnvironmentCard, EnvironmentSource, EnvironmentSurround, Headlamp, LightingSpace,
-    MAX_ENVIRONMENT_CARDS, MAX_GRADIENT_STOPS, MAX_LIGHTS, MAX_POSITIONAL_LIGHTS, MAX_SECTION_PLANES, PositionalLight,
-    PrimitiveRef, RenderCamera, RenderError, RenderOptions, ResolvedLight, ResolvedLighting,
-    SectionPlane, Sections, SpotCone, ToneMapping,
+    AmbientOcclusion, AnalyticEnvironment, BackgroundGradient, Bloom, CameraProjection, ClipPlanes,
+    EmitterLights, EnvironmentCard, EnvironmentSource, EnvironmentSurround, Headlamp,
+    LightingSpace, MAX_ENVIRONMENT_CARDS, MAX_GRADIENT_STOPS, MAX_LIGHTS, MAX_POSITIONAL_LIGHTS,
+    MAX_SECTION_PLANES, PositionalLight, PrimitiveRef, RenderCamera, RenderError, RenderOptions,
+    ResolvedLight, ResolvedLighting, SectionPlane, Sections, SpotCone, ToneMapping,
 };
 use serde::{Deserialize, Deserializer, de, de::DeserializeOwned};
 use std::collections::HashSet;
@@ -1108,7 +1108,10 @@ fn resolve_common(
         )));
     }
     let (background, background_gradient) = resolve_background(request.background)?;
-    for (name, color) in [("background", background), ("lineColor", request.line_color)] {
+    for (name, color) in [
+        ("background", background),
+        ("lineColor", request.line_color),
+    ] {
         if let Some(color) = color
             && !valid_color(color)
         {
@@ -2092,7 +2095,11 @@ mod tests {
                 "linear",
                 "stops[0].color channels outside 0..=1",
             ),
-            (vec![stop("0", white), stop("1", white)], "radial", "not linear"),
+            (
+                vec![stop("0", white), stop("1", white)],
+                "radial",
+                "not linear",
+            ),
         ] {
             let json = format!(
                 r#"{{"format":"raw","background":{{"kind":"{kind}","stops":[{}]}}}}"#,

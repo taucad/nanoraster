@@ -141,6 +141,69 @@ describe('image request serialization', () => {
     }
   });
 
+  it('should serialize gradient backgrounds with normalized stop colours and reject malformed ones by name', () => {
+    const background = {
+      kind: 'linear',
+      angle: 90,
+      stops: [
+        { offset: 0, color: '#FF000080' },
+        { offset: 1, color: [0, 0, 1, 1] },
+      ],
+    } as const;
+    const wire = {
+      kind: 'linear',
+      angle: 90,
+      stops: [
+        { offset: 0, color: [1, 0, 0, 128 / 255] },
+        { offset: 1, color: [0, 0, 1, 1] },
+      ],
+    };
+    expect(parse(toImageRequestJson({ format: 'raw', background }))).toEqual({
+      format: 'raw',
+      background: wire,
+    });
+    expect(parse(toImagesRequestJson({ format: 'raw', background, views: [{ id: 'front' }] }))).toEqual({
+      format: 'raw',
+      background: wire,
+      views: [{ id: 'front' }],
+    });
+    const stop = { offset: 0, color: '#000000' };
+    for (const [value, message] of [
+      [{ kind: 'radial', stops: [stop, stop] }, 'background.kind must be linear'],
+      [{ kind: 'linear', stops: [stop, stop], size: 1 }, 'background contains unknown property "size"'],
+      [
+        { kind: 'linear', angle: Number.NaN, stops: [stop, stop] },
+        'background.angle must be a finite number',
+      ],
+      [{ kind: 'linear', stops: [stop] }, 'background.stops must contain between 2 and 8 stops'],
+      [{ kind: 'linear', stops: Array.from({ length: 9 }, () => stop) }, 'between 2 and 8'],
+      [{ kind: 'linear', stops: [stop, 1] }, 'background.stops[1] must be an object'],
+      [
+        { kind: 'linear', stops: [stop, { ...stop, at: 1 }] },
+        'background.stops[1] contains unknown property',
+      ],
+      [
+        { kind: 'linear', stops: [{ ...stop, offset: 0.5 }, stop] },
+        'background.stops[1].offset must be between 0.5 and 1',
+      ],
+      [
+        { kind: 'linear', stops: [stop, { offset: 1 }] },
+        'background.stops[1].color must contain four channels',
+      ],
+      [
+        { kind: 'linear', stops: [stop, { offset: 1, color: 'red' }] },
+        'background.stops[1].color must be #RRGGBB',
+      ],
+    ] as const) {
+      expect(() =>
+        toImageRequestJson({ format: 'raw', background: value } as unknown as RenderImageOptions),
+      ).toThrow(message);
+    }
+    expect(() =>
+      toImageRequestJson({ format: 'raw', lineColor: background } as unknown as RenderImageOptions),
+    ).toThrow('lineColor must contain four channels');
+  });
+
   it('should serialize emitters and bloom and reject malformed values by name', () => {
     for (const bloom of [true, false, {}, { strength: 2, radius: 1 }] as const) {
       const emitters = { threshold: 1.5 };

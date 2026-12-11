@@ -63,9 +63,8 @@ const image = await renderImage(glb, { format: 'webp', width: 512 });
 
 ### `renderImages`
 
-Parse and upload a GLB once, then render an ordered set of identified views.
-This is the plan call. Each view can override the shared `width`, `height`,
-`format` and `quality`.
+Parse and upload a GLB once, then render an ordered set of identified views,
+each able to override `width`, `height`, `format` and `quality`.
 
 ```typescript
 export declare const renderImages: <const Options extends RenderImagesOptions>(
@@ -77,8 +76,7 @@ export declare const renderImages: <const Options extends RenderImagesOptions>(
 - **Parameters:** owned GLB bytes and shared settings with a non-empty view tuple.
 - **Returns:** a tuple that preserves the input view IDs and order. Each
   entry's MIME type follows its own `format` override.
-- **Throws:** the same errors as `renderImage`, plus an error when the
-  requested views and the returned images do not match.
+- **Throws:** as `renderImage`, or when the returned images do not match the views.
 
 ```typescript
 import { renderImages } from 'nanoraster';
@@ -102,9 +100,8 @@ export declare const encodeRgbaWebp: (
 ) => Promise<Uint8Array<ArrayBuffer>>;
 ```
 
-The input is top-row-first sRGB. Set `alpha` to describe whether its RGB
-channels are straight or premultiplied; the encoder snapshots the input before
-starting asynchronous work.
+The input is top-row-first sRGB; `alpha` says whether it is straight or
+premultiplied. The encoder snapshots the input before any asynchronous work.
 
 ### `EncodeRgbaWebpOptions`
 
@@ -112,9 +109,8 @@ starting asynchronous work.
 
 ## Renderer reuse
 
-The one-shot functions share one renderer per process. The first call creates
-it, and nothing disposes it.
-Create your own renderer to control lifetime or power preference.
+The one-shot functions share one process renderer that nothing disposes.
+Create your own to control lifetime or power preference.
 [Reuse the renderer](guides/reuse-the-renderer) covers when and how.
 
 ### `createRenderer`
@@ -140,9 +136,8 @@ const image = await renderer.renderImage(glb, { format: 'webp' });
 
 ### `Renderer`
 
-[`createRenderer`](#createrenderer) returns this persistent handle. Its two
-render methods mirror the module-level functions exactly: same options, same
-results, and byte-identical pixels on the same adapter.
+The persistent handle [`createRenderer`](#createrenderer) returns. Its render
+methods match the module functions, byte for byte on the same adapter.
 
 ```typescript
 export type Renderer = {
@@ -165,10 +160,9 @@ export type Renderer = {
   through one `renderImages` call, not a loop.
 - The next call **recovers device loss**: it rebuilds the device and uploads
   again.
-- `dispose()` marks the renderer disposed at once. It is idempotent and
-  backs `using` through `Symbol.dispose`. Every later call rejects with
-  `RenderError` code `'gpu'`, so create a new renderer instead of retrying.
-  GPU teardown follows the queued calls, with no completion signal.
+- `dispose()` is immediate, idempotent and backs `using`. Later calls reject
+  with code `'gpu'`; create a new renderer. GPU teardown follows the queued
+  calls, with no completion signal.
 
 ### `CreateRendererOptions`
 
@@ -176,8 +170,7 @@ export type Renderer = {
 
 ### `describeAdapter`
 
-Describe the adapter that a renderer with these options would bind. Pass the
-`powerPreference` that you would pass to `createRenderer`.
+Describe the adapter a renderer with these options would bind.
 
 ```typescript
 export declare const describeAdapter: (options?: CreateRendererOptions) => Promise<AdapterInfo | undefined>;
@@ -465,6 +458,20 @@ values.
 source.
 
 <auto-type-table path="./props.ts" name="RenderBloom" caption="RenderBloom properties" />
+
+### `RenderColor`
+
+```typescript
+export type RenderColor = readonly [number, number, number, number] | string;
+```
+
+### `RenderGradient`
+
+<auto-type-table path="./props.ts" name="RenderGradient" caption="RenderGradient properties" />
+
+### `RenderGradientStop`
+
+<auto-type-table path="./props.ts" name="RenderGradientStop" caption="RenderGradientStop properties" />
 
 ### `StrictRenderImagesOptions`
 
@@ -773,6 +780,7 @@ values; the table describes each range. Import them so caller-side checks cannot
 | `renderImageBackgroundPattern`             | `/^#[\dA-Fa-f]{6}(?:[\dA-Fa-f]{2})?$/u`   | hexadecimal colour          | `background`                   |
 | `renderImageMaxLights`                     | `8`                                       | lights per rig              | `lighting.lights`              |
 | `renderImageMaxEnvironmentCards`           | `16`                                      | cards per environment       | `environment.cards`            |
+| `renderImageMaxGradientStops`              | `8`                                       | stops per gradient          | `background.stops`             |
 | `renderImageRigExtentRange`                | `readonly [-64, 64]`                      | scene radii                 | headlamp offsets               |
 | `renderImageRadianceRange`                 | `readonly [0, 4096]`                      | linear radiance             | `cards[].radiance`, `surround` |
 | `renderImageEnvironmentCardSizeRange`      | `readonly [0.1, 170]`                     | degrees                     | `cards[].size`                 |
@@ -845,6 +853,10 @@ The directional-light cap for one rig.
 ### `renderImageMaxEnvironmentCards`
 
 The card cap for one analytic environment.
+
+### `renderImageMaxGradientStops`
+
+The stop cap for one gradient.
 
 ### `renderImageRigExtentRange`
 

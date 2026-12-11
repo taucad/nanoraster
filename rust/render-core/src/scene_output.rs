@@ -16,13 +16,10 @@ pub(crate) struct OutputFlags {
 impl OutputFlags {
     /// The flags a view needs, or `None` while `fs_output` alone serves it.
     pub(crate) fn of(options: &RenderOptions, glow: bool) -> Option<Self> {
-        options
-            .background_gradient
-            .is_some()
-            .then_some(Self {
-                gradient: true,
-                glow,
-            })
+        options.background_gradient.is_some().then_some(Self {
+            gradient: true,
+            glow,
+        })
     }
 }
 
@@ -96,7 +93,8 @@ impl SceneOutput {
         flags: OutputFlags,
         format: wgpu::TextureFormat,
     ) -> &wgpu::RenderPipeline {
-        let index = if let Some(index) = self.pipelines.iter().position(|(kept, _)| *kept == flags) {
+        let index = if let Some(index) = self.pipelines.iter().position(|(kept, _)| *kept == flags)
+        {
             index
         } else {
             let constants = [
@@ -167,7 +165,11 @@ fn sin_cos_degrees(degrees: f64) -> (f64, f64) {
 /// `linear-gradient` places it over a `width × height` image, and the stops
 /// in premultiplied display sRGB. The line parameter at pixel `p` (top-left
 /// origin) is `dot(p, xy) + z`: 0 at the start corner's line, 1 at the end.
-pub(crate) fn uniform(gradient: &BackgroundGradient, width: u32, height: u32) -> [f32; UNIFORM_FLOATS] {
+pub(crate) fn uniform(
+    gradient: &BackgroundGradient,
+    width: u32,
+    height: u32,
+) -> [f32; UNIFORM_FLOATS] {
     let mut data = [0f32; UNIFORM_FLOATS];
     let (sin, cos) = sin_cos_degrees(f64::from(gradient.angle));
     // CSS: 0deg points up, 90deg right; image rows run down.

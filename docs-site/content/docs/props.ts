@@ -15,6 +15,8 @@ export type {
   RenderImageView,
   RenderAmbientOcclusion,
   RenderBloom,
+  RenderGradient,
+  RenderGradientStop,
   RenderEmitters,
   RenderEmitterLights,
   RenderAnalyticEnvironment,

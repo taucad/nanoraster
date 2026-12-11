@@ -3028,7 +3028,11 @@ impl Renderer {
                         include_str!("scene_output.wgsl"),
                     ]
                     .concat(),
-                    [&state.frame_layout, &state.prim_layout, &state.object_layout],
+                    [
+                        &state.frame_layout,
+                        &state.prim_layout,
+                        &state.object_layout,
+                    ],
                 )
             });
             output.pipeline(&state.device, flags, COLOR_FORMAT);
@@ -3098,12 +3102,13 @@ impl Renderer {
             .bloom
             .as_ref()
             .map_or(&state.empty_scene, crate::bloom::BloomTargets::glow);
-        let scene_bind_group = |opaque: &wgpu::TextureView,
-                                composite: &wgpu::TextureView,
-                                ao: &wgpu::TextureView,
-                                post: bool,
-                                output: Option<&crate::scene_output::SceneOutput>| {
-            let mut entries = vec![
+        let scene_bind_group =
+            |opaque: &wgpu::TextureView,
+             composite: &wgpu::TextureView,
+             ao: &wgpu::TextureView,
+             post: bool,
+             output: Option<&crate::scene_output::SceneOutput>| {
+                let mut entries = vec![
                     wgpu::BindGroupEntry {
                         binding: 0,
                         resource: scene.texture_pixels.as_entire_binding(),
@@ -3148,25 +3153,24 @@ impl Renderer {
                             &state.empty_scene
                         }),
                     },
-            ];
-            if let Some(output) = output {
-                entries.push(wgpu::BindGroupEntry {
-                    binding: 8,
-                    resource: output.uniform.as_entire_binding(),
-                });
-            }
-            state.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("capture material resources"),
-                layout: output.map_or(&state.scene_layout, |output| &output.layout),
-                entries: &entries,
-            })
-        };
-        let scene_group = |opaque: &wgpu::TextureView,
-                           composite: &wgpu::TextureView,
-                           ao: &wgpu::TextureView,
-                           post: bool| {
-            scene_bind_group(opaque, composite, ao, post, None)
-        };
+                ];
+                if let Some(output) = output {
+                    entries.push(wgpu::BindGroupEntry {
+                        binding: 8,
+                        resource: output.uniform.as_entire_binding(),
+                    });
+                }
+                state.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("capture material resources"),
+                    layout: output.map_or(&state.scene_layout, |output| &output.layout),
+                    entries: &entries,
+                })
+            };
+        let scene_group =
+            |opaque: &wgpu::TextureView,
+             composite: &wgpu::TextureView,
+             ao: &wgpu::TextureView,
+             post: bool| { scene_bind_group(opaque, composite, ao, post, None) };
         let empty_resources = scene_group(
             &state.empty_scene,
             &state.empty_scene,
@@ -3549,7 +3553,10 @@ impl Renderer {
             true,
         );
         let scene_output = output_flags.map(|flags| {
-            let output = state.scene_output.as_ref().expect("scene output ensured above");
+            let output = state
+                .scene_output
+                .as_ref()
+                .expect("scene output ensured above");
             let group = scene_bind_group(
                 &state.empty_scene,
                 &targets.opaque_view,
@@ -3678,10 +3685,10 @@ impl Renderer {
             height: options.height,
             unpadded_bytes_per_row: targets.unpadded_bytes_per_row,
             padded_bytes_per_row: targets.padded_bytes_per_row,
-            opaque_background: options
-                .background_gradient
-                .as_ref()
-                .map_or(clear_color(options).a == 1.0, crate::BackgroundGradient::is_opaque),
+            opaque_background: options.background_gradient.as_ref().map_or(
+                clear_color(options).a == 1.0,
+                crate::BackgroundGradient::is_opaque,
+            ),
         };
         Ok(in_flight)
     }
@@ -6434,7 +6441,11 @@ mod tests {
                 for channel in 0..3 {
                     let error = f64::from(shown[channel]) - expected(index / width, channel);
                     // Half a step of dither, half a step of rounding.
-                    assert!(error.abs() <= 1.1, "row {} channel {channel}: {error}", index / width);
+                    assert!(
+                        error.abs() <= 1.1,
+                        "row {} channel {channel}: {error}",
+                        index / width
+                    );
                     dithered += usize::from(error.abs() > 0.5);
                 }
             } else if flat[3] == 255 && flat[..3] == shown[..3] {
@@ -6448,7 +6459,9 @@ mod tests {
             ..gradient
         });
         let mirrored = render_test_scene(&mut renderer, cube_with_edges(false), options);
-        let row = |image: &Rendered, row: usize| image.rgba[row * width * 4..row * width * 4 + 4].to_vec();
+        let row = |image: &Rendered, row: usize| {
+            image.rgba[row * width * 4..row * width * 4 + 4].to_vec()
+        };
         assert!(row(&mirrored, 0)[2] > row(&mirrored, height - 1)[2]);
         assert!(row(&shown, 0)[2] < row(&shown, height - 1)[2]);
         renderer.destroy();

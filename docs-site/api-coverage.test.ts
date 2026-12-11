@@ -37,6 +37,8 @@ const tableNames = [
   'RenderEmitters',
   'RenderEmitterLights',
   'RenderBloom',
+  'RenderGradient',
+  'RenderGradientStop',
   'RenderLightingRig',
   'RenderHeadlamp',
   'RenderEnvironmentPreset',
@@ -116,6 +118,8 @@ const expectedFields: Record<(typeof tableNames)[number], readonly string[]> = {
   RenderEmitters: ['threshold', 'lights'],
   RenderEmitterLights: ['gain', 'maxLights', 'patchDirectionality'],
   RenderBloom: ['strength', 'radius'],
+  RenderGradient: ['kind', 'angle', 'stops'],
+  RenderGradientStop: ['offset', 'color'],
   RenderLightingRig: ['lights', 'headlamp', 'ambient', 'environment', 'space', 'exposure'],
   RenderHeadlamp: ['intensity', 'rightOffset', 'upOffset'],
   RenderEnvironmentPreset: ['preset', 'intensity', 'space', 'surround', 'cards'],
@@ -235,7 +239,7 @@ describe('API documentation coverage', () => {
   it('stringifies exact types as tight CommonMark property lists', async () => {
     const output = (await Promise.all(tableNames.map(generateDoc))).map(stringifyDoc).join('\n\n');
     expect(output).toContain('`Uint8Array<ArrayBuffer>`');
-    expect(output).toContain('`string | readonly [number, number, number, number] | undefined`');
+    expect(output).toContain('`RenderColor | RenderGradient | undefined`');
     expect(output).toContain('default `0.92 (jpeg), 1 (webp)`');
     expect(output).not.toContain('<TypeTable');
     expect(output).not.toContain('<br>');
@@ -287,7 +291,7 @@ describe('static agent documentation', () => {
     const full = readFileSync(resolve(output, 'llms-full.txt'), 'utf8');
     for (const name of exported) expect(hasWholeToken(full, name)).toBe(true);
     expect(full).toContain('`Uint8Array<ArrayBuffer>`');
-    expect(full).toContain('string | readonly [number, number, number, number] | undefined');
+    expect(full).toContain('RenderColor | RenderGradient | undefined');
     expect(full).not.toContain('<TypeTable');
     expect(full).not.toContain('<br>');
     expect(full).not.toContain('\\|');
