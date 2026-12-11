@@ -1205,14 +1205,14 @@ const assertRange = (
   }
 };
 
-/** Checks `record[key]`, when present, against `bounds`, naming it `${name}.${key}`. */
+/** Checks the field `name` ends with, when `record` has it, against `bounds`. */
 const assertOptionalRange = (
   record: Record<string, unknown>,
-  key: string,
   name: string,
   bounds: readonly [minimum: number, maximum: number],
 ): void => {
-  if (record[key] !== undefined) assertRange(record[key], `${name}.${key}`, bounds);
+  const value = record[name.slice(name.lastIndexOf('.') + 1)];
+  if (value !== undefined) assertRange(value, name, bounds);
 };
 
 const assertOptionalEnum = (value: unknown, name: string, allowed: readonly string[]): void => {
@@ -1678,44 +1678,43 @@ const validateLighting = (lighting: unknown): void => {
 const validateEmitterLights = (lights: unknown): void => {
   if (lights === undefined || typeof lights === 'boolean') return;
   if (!isRecord(lights)) throw new TypeError('emitters.lights must be a boolean or an object');
-  const name = 'emitters.lights';
-  assertKnownKeys(lights, emitterLightsKeys, name);
-  assertOptionalRange(lights, 'gain', name, renderImageEmitterLightGainRange);
-  assertOptionalRange(lights, 'maxLights', name, [0, renderImageMaxPositionalLights]);
+  assertKnownKeys(lights, emitterLightsKeys, 'emitters.lights');
+  assertOptionalRange(lights, 'emitters.lights.gain', renderImageEmitterLightGainRange);
+  assertOptionalRange(lights, 'emitters.lights.maxLights', [0, renderImageMaxPositionalLights]);
   if (lights['maxLights'] !== undefined && !Number.isInteger(lights['maxLights']))
     throw new TypeError('emitters.lights.maxLights must be a whole number');
-  assertOptionalRange(lights, 'patchDirectionality', name, [0, 1]);
+  assertOptionalRange(lights, 'emitters.lights.patchDirectionality', [0, 1]);
 };
 
 const validateEmission = (emitters: unknown, bloom: unknown): void => {
   if (emitters !== undefined) {
     if (!isRecord(emitters)) throw new TypeError('emitters must be an object');
     assertKnownKeys(emitters, emittersKeys, 'emitters');
-    assertOptionalRange(emitters, 'threshold', 'emitters', renderImageEmitterThresholdRange);
+    assertOptionalRange(emitters, 'emitters.threshold', renderImageEmitterThresholdRange);
     validateEmitterLights(emitters['lights']);
   }
   if (bloom === undefined || typeof bloom === 'boolean') return;
   if (!isRecord(bloom)) throw new TypeError('bloom must be a boolean or an object');
   assertKnownKeys(bloom, bloomKeys, 'bloom');
-  assertOptionalRange(bloom, 'strength', 'bloom', renderImageBloomStrengthRange);
-  assertOptionalRange(bloom, 'radius', 'bloom', renderImageBloomRadiusRange);
+  assertOptionalRange(bloom, 'bloom.strength', renderImageBloomStrengthRange);
+  assertOptionalRange(bloom, 'bloom.radius', renderImageBloomRadiusRange);
 };
 
 const validateAo = (ao: unknown): void => {
   if (ao === undefined) return;
   if (!isRecord(ao)) throw new TypeError('ao must be an object');
   assertKnownKeys(ao, aoKeys, 'ao');
-  assertOptionalRange(ao, 'radiusPixels', 'ao', [1, 128]);
-  assertOptionalRange(ao, 'intensity', 'ao', [0, 8]);
-  assertOptionalRange(ao, 'distanceFalloff', 'ao', [0.01, 1]);
-  assertOptionalRange(ao, 'falloffEndRatio', 'ao', [0.1, 100]);
-  assertOptionalRange(ao, 'falloffRange', 'ao', [0.01, 1]);
-  assertOptionalRange(ao, 'denoiseDepthTolerance', 'ao', [0.01, 10]);
+  assertOptionalRange(ao, 'ao.radiusPixels', [1, 128]);
+  assertOptionalRange(ao, 'ao.intensity', [0, 8]);
+  assertOptionalRange(ao, 'ao.distanceFalloff', [0.01, 1]);
+  assertOptionalRange(ao, 'ao.falloffEndRatio', [0.1, 100]);
+  assertOptionalRange(ao, 'ao.falloffRange', [0.01, 1]);
+  assertOptionalRange(ao, 'ao.denoiseDepthTolerance', [0.01, 10]);
   if (ao['samples'] !== undefined) {
     assertRange(ao['samples'], 'ao.samples', [1, 64]);
     if (!Number.isInteger(ao['samples'])) throw new TypeError('ao.samples must be an integer');
   }
-  assertOptionalRange(ao, 'resolutionScale', 'ao', [0.25, 1]);
+  assertOptionalRange(ao, 'ao.resolutionScale', [0.25, 1]);
 };
 
 const validateVisiblePrimitives = (value: unknown, path: string): void => {
