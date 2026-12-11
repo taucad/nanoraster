@@ -459,6 +459,8 @@ struct DeviceState {
     queue: wgpu::Queue,
     pass_local_usage: wgpu::TextureUsages,
     shader: wgpu::ShaderModule,
+    /// `shader` with the light-source target, built for the first visible source.
+    emission_shader: Option<wgpu::ShaderModule>,
     frame_buffer: wgpu::Buffer,
     /// The frame group for the current view's environment: `room_frame`, or
     /// the card environment's group.
@@ -1042,7 +1044,7 @@ fn frame_uniform(camera: CameraState, options: &RenderOptions) -> [f32; FRAME_FL
     ]);
     // The AO passes apply the visibility exponent before denoising, as GTAO does.
     data[FRAME_SECTION_TAIL + 8] = 1.0;
-    // The light-source threshold `fs_mesh_emission` gates emission with.
+    // The light-source threshold `mesh_emission.wgsl` gates emission with.
     data[FRAME_SECTION_TAIL + 10] = options.emitter_threshold;
     data[FRAME_SECTION_TAIL + 9] = f32::from_bits(match options.tone_mapping {
         crate::ToneMapping::Neutral => 0u32,
@@ -1157,9 +1159,37 @@ fn clear_color(options: &RenderOptions) -> wgpu::Color {
         })
 }
 
+/// The render module, with `fs_mesh`'s targets from `mesh_targets`: colour
+/// only (`mesh_color.wgsl`), or colour and light-source emission
+/// (`mesh_emission.wgsl`) in a second module built only for scenes with a
+/// visible source. Keeping the surface body inline in one entry point keeps
+/// its pipelines as quick to compile as before the emission target existed.
+fn render_shader(device: &wgpu::Device, mesh_targets: &str) -> wgpu::ShaderModule {
+    device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("render-core"),
+        source: wgpu::ShaderSource::Wgsl(
+            [
+                include_str!("shader.wgsl"),
+                include_str!("physical.wgsl"),
+                include_str!("lighting.wgsl"),
+                mesh_targets,
+            ]
+            .concat()
+            .into(),
+        ),
+    })
+}
+
+/// The modules one pipeline pair compiles from: `mesh` draws the surfaces,
+/// `common` everything else.
+struct PipelineShaders<'a> {
+    common: &'a wgpu::ShaderModule,
+    mesh: &'a wgpu::ShaderModule,
+}
+
 fn create_pipeline_pair(
     device: &wgpu::Device,
-    shader: &wgpu::ShaderModule,
+    shaders: PipelineShaders<'_>,
     pipeline_layout: &wgpu::PipelineLayout,
     line_width_px: f32,
     wireframe: bool,
@@ -1263,7 +1293,7 @@ fn create_pipeline_pair(
             label: Some("mesh"),
             layout: Some(pipeline_layout),
             vertex: wgpu::VertexState {
-                module: shader,
+                module: shaders.mesh,
                 entry_point: Some("vs_mesh"),
                 compilation_options: Default::default(),
                 buffers: &[
@@ -1280,12 +1310,8 @@ fn create_pipeline_pair(
                 ],
             },
             fragment: Some(wgpu::FragmentState {
-                module: shader,
-                entry_point: Some(if emission.target {
-                    "fs_mesh_emission"
-                } else {
-                    "fs_mesh"
-                }),
+                module: shaders.mesh,
+                entry_point: Some("fs_mesh"),
                 compilation_options: wgpu::PipelineCompilationOptions {
                     constants: &[
                         ("TEXTURE_MASK", f64::from(features.texture_mask)),
@@ -1334,13 +1360,13 @@ fn create_pipeline_pair(
             label: Some("line"),
             layout: Some(pipeline_layout),
             vertex: wgpu::VertexState {
-                module: shader,
+                module: shaders.common,
                 entry_point: Some("vs_line"),
                 compilation_options: Default::default(),
                 buffers: &[Some(segment_layout.clone())],
             },
             fragment: Some(wgpu::FragmentState {
-                module: shader,
+                module: shaders.common,
                 entry_point: Some("fs_line"),
                 compilation_options: Default::default(),
                 targets,
@@ -1378,13 +1404,13 @@ fn create_pipeline_pair(
         label: Some("section cap"),
         layout: Some(pipeline_layout),
         vertex: wgpu::VertexState {
-            module: shader,
+            module: shaders.common,
             entry_point: Some("vs_cap"),
             compilation_options: Default::default(),
             buffers: &[Some(cap_layout)],
         },
         fragment: Some(wgpu::FragmentState {
-            module: shader,
+            module: shaders.common,
             entry_point: Some("fs_cap"),
             compilation_options: Default::default(),
             targets: std::slice::from_ref(&color_target),
@@ -1414,13 +1440,13 @@ fn create_pipeline_pair(
             label: Some(label),
             layout: Some(pipeline_layout),
             vertex: wgpu::VertexState {
-                module: shader,
+                module: shaders.common,
                 entry_point: Some("vs_screen"),
                 compilation_options: Default::default(),
                 buffers: &[],
             },
             fragment: Some(wgpu::FragmentState {
-                module: shader,
+                module: shaders.common,
                 entry_point: Some(entry_point),
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
@@ -1809,18 +1835,7 @@ impl DeviceState {
 
         let pass_local_usage = pass_local_attachment_usage(&device).await;
 
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("render-core"),
-            source: wgpu::ShaderSource::Wgsl(
-                [
-                    include_str!("shader.wgsl"),
-                    include_str!("physical.wgsl"),
-                    include_str!("lighting.wgsl"),
-                ]
-                .concat()
-                .into(),
-            ),
-        });
+        let shader = render_shader(&device, include_str!("mesh_color.wgsl"));
 
         // Matrices are overwritten by every view before a draw; zero-fill so
         // the buffer is never uninitialised.
@@ -2083,6 +2098,7 @@ impl DeviceState {
             queue,
             pass_local_usage,
             shader,
+            emission_shader: None,
             frame_buffer,
             frame_bind_group: room_frame.clone(),
             frame_layout,
@@ -2521,10 +2537,21 @@ impl Renderer {
             self.state.pipelines.remove(0);
         }
         self.counters.pipeline_sets += 1;
+        let state = &mut self.state;
+        let mesh = if emission.target {
+            &*state.emission_shader.get_or_insert_with(|| {
+                render_shader(&state.device, include_str!("mesh_emission.wgsl"))
+            })
+        } else {
+            &state.shader
+        };
         let pair = create_pipeline_pair(
-            &self.state.device,
-            &self.state.shader,
-            &self.state.pipeline_layout,
+            &state.device,
+            PipelineShaders {
+                common: &state.shader,
+                mesh,
+            },
+            &state.pipeline_layout,
             line_width_px,
             wireframe,
             features,

@@ -57,7 +57,7 @@ struct Prim {
 @group(3) @binding(3) var composite_scene: texture_2d<f32>;
 @group(3) @binding(4) var ao_scene: texture_2d<f32>;
 @group(3) @binding(5) var ao_view_depth: texture_2d<f32>;
-// Light-source emission (`fs_mesh_emission`) and its bloom, while a visible
+// Light-source emission (`mesh_emission.wgsl`) and its bloom, while a visible
 // light source draws; otherwise an empty texture no entry point reads.
 @group(3) @binding(6) var emission_scene: texture_2d<f32>;
 @group(3) @binding(7) var glow_scene: texture_2d<f32>;
@@ -122,37 +122,11 @@ fn material_fresnel(f0: vec3<f32>, f90: vec3<f32>, cosine: f32, iridescence: f32
     return mix(regular, film_fresnel(prim.iridescence.y, cosine, thickness, f0), iridescence);
 }
 
-// A surface's shaded colour and its emission term (emissive colour times
-// strength times map), which the light-source target keeps.
-struct Shaded {
-    color: vec4<f32>,
-    emission: vec3<f32>,
-}
-
+// `MeshTargets` and `mesh_targets` come from `mesh_color.wgsl`, or from
+// `mesh_emission.wgsl` in the module that light-source scenes draw with, so
+// the surface body stays inline in one entry point either way.
 @fragment
-fn fs_mesh(in: MeshOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
-    return shade_mesh(in, front_facing).color;
-}
-
-struct MeshEmissionOut {
-    @location(0) color: vec4<f32>,
-    @location(1) emission: vec4<f32>,
-}
-
-// The Tau viewer's emissive target: only light sources write their emission,
-// by the peak channel against the threshold so a saturated lamp of any hue
-// counts. Glass and blended surfaces own nothing here unless they emit
-// themselves, so a source behind them keeps its emission (the target blends
-// source-over with alpha 0 or 1); every other surface replaces what it covers.
-@fragment
-fn fs_mesh_emission(in: MeshOut, @builtin(front_facing) front_facing: bool) -> MeshEmissionOut {
-    let shaded = shade_mesh(in, front_facing);
-    let source = step(frame.display.z, max(shaded.emission.r, max(shaded.emission.g, shaded.emission.b)));
-    let owner = select(1.0, 0.0, prim.transmission.x > 0.0 || prim.pbr.z == 2.0);
-    return MeshEmissionOut(shaded.color, vec4<f32>(shaded.emission * source, max(owner, source)));
-}
-
-fn shade_mesh(in: MeshOut, front_facing: bool) -> Shaded {
+fn fs_mesh(in: MeshOut, @builtin(front_facing) front_facing: bool) -> MeshTargets {
     let is_front = front_facing == (in.model_scale.w > 0.0);
     let geometric_n = normalize(select(-in.view_normal, in.view_normal, is_front));
     let n = mapped_normal(in, geometric_n, 2u, prim.misc.x);
@@ -200,7 +174,7 @@ fn shade_mesh(in: MeshOut, front_facing: bool) -> Shaded {
     }
     if (prim.pbr.z == 1.0 && base.a < prim.pbr.w) { discard; }
     if (prim.pbr.z != 2.0) { base.a = 1.0; }
-    if (prim.anisotropy.w != 0.0) { return Shaded(base, vec3<f32>(0.0)); }
+    if (prim.anisotropy.w != 0.0) { return mesh_targets(base, vec3<f32>(0.0)); }
     let ior = prim.transmission.z;
     let ratio = (ior - 1.0) / (ior + 1.0);
     let dielectric_f0 = min(vec3<f32>(ratio * ratio) * spec_color, vec3<f32>(1.0)) * spec_weight;
@@ -277,7 +251,7 @@ fn shade_mesh(in: MeshOut, front_facing: bool) -> Shaded {
     // OPAQUE transmission replaces the pixel, including its coverage alpha;
     // only glTF BLEND composites with the surface behind it. Retain premultiplied
     // HDR in both cases (the blend pipeline performs that multiplication itself).
-    return Shaded(vec4<f32>(select(color * base.a, color, prim.pbr.z == 2.0), base.a), emission);
+    return mesh_targets(vec4<f32>(select(color * base.a, color, prim.pbr.z == 2.0), base.a), emission);
 }
 
 // The AO pass's MRT: view depth plus the shading normal `fs_mesh` uses (normal
