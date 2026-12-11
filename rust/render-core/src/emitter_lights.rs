@@ -88,13 +88,18 @@ pub(crate) fn derive<'a>(
 ) -> Vec<PositionalLight> {
     // Materials in first-seen order, as the viewer's `Map` keeps them.
     let mut groups: Vec<(Vec3, f32, Vec3, Vec3)> = Vec::new();
-    let mut slots = std::collections::HashMap::new();
+    // Group slot by glTF material index plus one (0 for the default material).
+    let mut slots: Vec<Option<usize>> = Vec::new();
     for patch in patches {
         let peak = patch.emission.max_element();
         if !(peak > 0.0 && peak >= threshold) {
             continue;
         }
-        let slot = *slots.entry(patch.material).or_insert_with(|| {
+        let key = patch.material.map_or(0, |index| index + 1);
+        if slots.len() <= key {
+            slots.resize(key + 1, None);
+        }
+        let slot = *slots[key].get_or_insert_with(|| {
             groups.push((patch.emission, 0.0, Vec3::ZERO, Vec3::ZERO));
             groups.len() - 1
         });
