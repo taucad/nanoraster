@@ -312,8 +312,9 @@ describe('static agent documentation', () => {
     // `falloffEndRatio` and `falloffRange` in place of `thicknessRatio` bring it to 944,221 on CI;
     // the analytic environment's preset, environment, surround and card tables in place of the
     // light-card and environment tables, with five constants in place of two, bring it to 999,561 on CI;
-    // the `never` fields that keep a preset and an analytic environment exclusive bring it to 1,007,152 on CI.
-    expect(statSync(apiHtml).size).toBeLessThan(1_009_000);
+    // the `never` fields that keep a preset and an analytic environment exclusive bring it to 1,007,152 on CI;
+    // the `emitters` and `bloom` options, their two tables and three bounds bring it to 1,041,849 on CI.
+    expect(statSync(apiHtml).size).toBeLessThan(1_044_000);
 
     const optionsHtml = readFileSync(apiHtml, 'utf8');
     expect(optionsHtml).toContain('aria-label="RenderImageOptions properties"');
