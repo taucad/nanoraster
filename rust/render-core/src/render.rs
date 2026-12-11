@@ -3135,7 +3135,7 @@ impl Renderer {
                     ],
                 )
             });
-            output.pipeline(&state.device, flags, COLOR_FORMAT);
+            output.pipeline(&state.device, flags, COLOR_FORMAT, HDR_FORMAT, DEPTH_FORMAT);
             if let Some(gradient) = &options.background_gradient {
                 state.queue.write_buffer(
                     &output.uniform,
@@ -3646,9 +3646,11 @@ impl Renderer {
             true,
         );
         // The viewer's presentation: display-transformed surfaces (and section
-        // caps), FXAA over them, then the analytically covered edges, and the
-        // background composited last. The opaque image's first level is free
-        // once displayed, so it holds the filtered frame the edges draw into.
+        // caps), an opaque backdrop and the glow, FXAA over them, then the
+        // analytically covered edges; a translucent background composites
+        // last, as the page under a transparent canvas. The opaque image's
+        // first level is free once displayed, so it holds the filtered frame
+        // the edges draw into.
         let depth_attachment = Some(wgpu::RenderPassDepthStencilAttachment {
             view: &targets.depth_view,
             depth_ops: Some(wgpu::Operations {
@@ -3681,7 +3683,18 @@ impl Renderer {
                 true,
                 Some(output),
             );
-            (output.cached(flags), group)
+            // The display transform reads the glow and the ground's bake;
+            // its scene image stays bound by `final_resources` alone.
+            let backdrop = flags.under.then(|| {
+                scene_bind_group(
+                    &state.empty_scene,
+                    &state.empty_scene,
+                    &state.empty_ao,
+                    true,
+                    Some(output),
+                )
+            });
+            (output.cached(flags), group, backdrop)
         });
         for (label, view, resources) in [
             ("display transform", &targets.display_view, &final_resources),
@@ -3721,8 +3734,8 @@ impl Renderer {
             pass.set_bind_group(1, &state.default_material, &[]);
             pass.set_bind_group(2, &state.identity_object, &[]);
             if output {
-                if let Some((pipeline, group)) = &scene_output {
-                    pass.set_pipeline(pipeline);
+                if let Some((pipelines, group, _)) = &scene_output {
+                    pass.set_pipeline(&pipelines.output);
                     pass.set_bind_group(3, group, &[]);
                 } else {
                     pass.set_pipeline(&pair.output);
@@ -3736,6 +3749,16 @@ impl Renderer {
                     pass.set_vertex_buffer(0, cap.vertices.slice(..));
                     pass.set_index_buffer(cap.indices.slice(..), wgpu::IndexFormat::Uint32);
                     pass.draw_indexed(0..cap.index_count, 0, 0..1);
+                }
+                // An opaque backdrop lies under the surfaces and caps before
+                // FXAA, and the glow over them, as the viewer's scene pass
+                // and composite draw them.
+                if let Some((pipelines, _, Some(group))) = &scene_output {
+                    pass.set_bind_group(3, group, &[]);
+                    for pipeline in [&pipelines.backdrop, &pipelines.glow].into_iter().flatten() {
+                        pass.set_pipeline(pipeline);
+                        pass.draw(0..3, 0..1);
+                    }
                 }
             } else {
                 pass.set_pipeline(&pair.fxaa);
@@ -6451,21 +6474,59 @@ mod tests {
     }
 
     #[test]
-    fn opaque_background_composites_the_straight_image_in_the_encoded_domain() {
-        // The Tau viewer's page shows its canvas as `sRGB(c)·a + bg·(1 − a)`
-        // (`encodeFrameOutput`, then the browser's source-over), so an opaque
-        // background equals the transparent render's straight-alpha image
-        // composited over it in 8-bit sRGB, not a blend in linear light.
+    fn opaque_background_lies_under_the_surfaces_in_linear_light() {
+        // The Tau viewer draws its backdrop in the scene pass, then tone maps
+        // and runs FXAA on the opaque frame and draws the edges over it, so
+        // every partly covered pixel blends with the background in linear
+        // light. Over black that is exactly the transparent render's
+        // premultiplied image: FXAA sees the same colour either way.
         let mut renderer =
             pollster::block_on(Renderer::new(wgpu::PowerPreference::HighPerformance)).expect("GPU");
-        let background = [0.2_f32, 0.4, 0.6];
         let mut options = physical_options();
         options.lines = true;
         options.background = None;
         let transparent = render_test_scene(&mut renderer, cube_with_edges(false), options.clone());
+        options.background = Some([0.0, 0.0, 0.0, 1.0]);
+        let black = render_test_scene(&mut renderer, cube_with_edges(false), options.clone());
+        let (mut partial, mut unlike_encoded) = (0, 0);
+        for (straight, shown) in transparent
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(black.rgba.as_chunks::<4>().0)
+        {
+            assert_eq!(shown[3], 255);
+            let alpha = f32::from(straight[3]) / 255.0;
+            partial += usize::from((1..255).contains(&straight[3]));
+            for channel in 0..3 {
+                let linear = crate::texture::encoded(
+                    crate::texture::linear(straight[channel], true) * alpha,
+                    true,
+                );
+                // Two 8-bit roundings of the transparent image, one of this one.
+                assert!(
+                    shown[channel].abs_diff(linear) <= 2,
+                    "{straight:?} over black shows {shown:?}"
+                );
+                let encoded = f32::from(straight[channel]) * alpha;
+                unlike_encoded += usize::from((f32::from(shown[channel]) - encoded).abs() > 4.0);
+            }
+        }
+        assert!(
+            partial > 50,
+            "exercise partial coverage, not just opaque pixels"
+        );
+        assert!(
+            unlike_encoded > 0,
+            "a display-sRGB composite would pass too"
+        );
+        // Over a colour, uncovered pixels show it exactly and edges sit
+        // nearer the linear-light blend than the display-sRGB one.
+        let background = [0.2_f32, 0.4, 0.6];
         options.background = Some([background[0], background[1], background[2], 1.0]);
         let shown = render_test_scene(&mut renderer, cube_with_edges(false), options);
-        let (mut partial, mut unlike_linear) = (0, 0);
+        let (mut linear_error, mut encoded_error) = (0.0, 0.0);
         for (straight, shown) in transparent
             .rgba
             .as_chunks::<4>()
@@ -6474,33 +6535,27 @@ mod tests {
             .zip(shown.rgba.as_chunks::<4>().0)
         {
             assert_eq!(shown[3], 255);
-            if straight[3] == 255 {
-                // Covered pixels take the exact linear path either way.
-                assert_eq!(shown[..3], straight[..3]);
-            }
             let alpha = f32::from(straight[3]) / 255.0;
-            partial += usize::from((1..255).contains(&straight[3]));
             for (channel, bg) in background.into_iter().enumerate() {
-                let encoded = f32::from(straight[channel]) * alpha + bg * 255.0 * (1.0 - alpha);
-                // Two 8-bit roundings of the transparent image, one of this one.
-                assert!(
-                    (f32::from(shown[channel]) - encoded).abs() <= 2.0,
-                    "{straight:?} over {background:?} shows {shown:?}"
-                );
+                if straight[3] == 0 {
+                    assert!(shown[channel].abs_diff(crate::texture::encoded(bg, false)) <= 1);
+                    continue;
+                }
                 let linear = crate::texture::encoded(
                     crate::texture::linear(straight[channel], true) * alpha
                         + crate::texture::linear(crate::texture::encoded(bg, false), true)
                             * (1.0 - alpha),
                     true,
                 );
-                unlike_linear += usize::from(shown[channel].abs_diff(linear) > 4);
+                let encoded = f32::from(straight[channel]) * alpha + bg * 255.0 * (1.0 - alpha);
+                linear_error += f32::from(shown[channel].abs_diff(linear));
+                encoded_error += (f32::from(shown[channel]) - encoded).abs();
             }
         }
         assert!(
-            partial > 50,
-            "exercise partial coverage, not just opaque pixels"
+            linear_error < encoded_error,
+            "{linear_error} vs {encoded_error}"
         );
-        assert!(unlike_linear > 0, "a linear-light blend would pass too");
         renderer.destroy();
     }
 
@@ -6764,11 +6819,24 @@ mod tests {
                 ..untoned
             },
         );
+        // FXAA now filters the glow with the frame, as the viewer's does, so
+        // a few edge pixels move; none goes dark, as an unclamped screen
+        // factor would make it, and the frame as a whole brightens.
+        let darker = flat
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(flat_glow.as_chunks::<4>().0)
+            .filter(|(a, b)| a.iter().zip(*b).any(|(a, b)| b.saturating_add(1) < *a))
+            .count();
+        assert!(darker * 100 <= flat.len() / 4, "{darker} pixels darker");
         assert!(
             flat.iter()
                 .zip(&flat_glow)
-                .all(|(a, b)| b.saturating_add(1) >= *a)
+                .all(|(a, b)| b.saturating_add(32) >= *a)
         );
+        let total = |image: &[u8]| image.iter().map(|&value| u64::from(value)).sum::<u64>();
+        assert!(total(&flat_glow) > total(&flat));
         // A surface that emits nothing is never a light source, even at
         // threshold 0: the cube's grey faces add no target.
         let grey = render_test_scene(&mut renderer, cube_with_edges(false), lamp_options()).rgba;
@@ -7846,10 +7914,16 @@ mod tests {
                     options,
                 );
                 let x = size / 2;
-                // Black over white blends in sRGB, so the encoded value is
-                // one minus the coverage.
+                // Black edges draw over the opaque white frame in linear
+                // light, as the viewer's do, so the decoded value is one
+                // minus the coverage.
                 let coverage: f64 = (0..size)
-                    .map(|y| 1.0 - f64::from(rendered.rgba[((y * size + x) * 4) as usize]) / 255.0)
+                    .map(|y| {
+                        1.0 - f64::from(crate::texture::linear(
+                            rendered.rgba[((y * size + x) * 4) as usize],
+                            true,
+                        ))
+                    })
                     .sum();
                 assert!((coverage - f64::from(width)).abs() < 0.35);
             }
@@ -9037,7 +9111,7 @@ mod tests {
         };
         let grounded = render(&mut renderer, ground_options(Some(shadowed), true));
         let width = plain.width as usize;
-        let (mut darker, mut floor) = (0, 0);
+        let (mut darker, mut floor, mut moved, mut model) = (0, 0, 0, 0);
         for (index, ((plain, grounded), covered)) in pixels(&plain)
             .iter()
             .zip(pixels(&grounded))
@@ -9045,7 +9119,14 @@ mod tests {
             .enumerate()
         {
             if covered[3] == 255 {
-                assert_eq!(plain, grounded, "the model keeps pixel {index}");
+                // FXAA filters the floor with the model's silhouette, as the
+                // viewer's does, so only an edge pixel moves, and by little.
+                model += 1;
+                moved += usize::from(plain != grounded);
+                assert!(
+                    plain.iter().zip(grounded).all(|(a, b)| a.abs_diff(*b) <= 2),
+                    "the model keeps pixel {index}: {plain:?} {grounded:?}"
+                );
             } else if index / width < 20 {
                 // The top rows look over the floor's far edge.
                 assert_eq!(plain, grounded, "the sky keeps pixel {index}");
@@ -9060,6 +9141,7 @@ mod tests {
             darker > 200 && darker < floor / 2,
             "{darker} of {floor} floor pixels darken"
         );
+        assert!(moved * 20 <= model, "{moved} of {model} model pixels move");
 
         // The dark scheme's floor light brightens the floor beyond the shadow.
         let lit = render(&mut renderer, ground_options(Some(floor_only()), true));
@@ -9250,6 +9332,19 @@ mod tests {
         }
         assert!(darker > 300, "{darker} model pixels darken near the floor");
         assert_eq!(brighter, 0);
+        // Direct light keeps its strength, as the viewer's headlamp does: lit
+        // by its lights alone, the model renders as without the occlusion.
+        let mut direct = ground_options(Some(floor_only()), false);
+        direct.ao = None;
+        direct.lighting.ambient = 0.0;
+        direct.lighting.environment = false;
+        let unoccluded = render_test_scene(&mut renderer, cube_with_edges(false), direct.clone());
+        direct.ground = Some(crate::GroundOptions::default());
+        assert_eq!(
+            render_test_scene(&mut renderer, cube_with_edges(false), direct).rgba,
+            unoccluded.rgba
+        );
+        renderer.destroy();
     }
 
     #[test]
@@ -9275,7 +9370,7 @@ mod tests {
             )
             .rgba,
         );
-        let mut brighter = [0; 2];
+        let (mut brighter, mut darker) = ([0; 2], [0; 2]);
         for (slot, space) in [crate::LightingSpace::World, crate::LightingSpace::View]
             .into_iter()
             .enumerate()
@@ -9315,11 +9410,14 @@ mod tests {
             let plain = render_test_scene(&mut renderer, cube_with_edges(false), lit(floor_only()));
             let pooled = render_test_scene(&mut renderer, cube_with_edges(false), lit(pooled));
             for (plain, pooled) in pixels(&plain).iter().zip(pixels(&pooled)) {
-                assert!(pooled[0] >= plain[0]);
+                // FXAA filters the pool with the silhouette, as the viewer's
+                // does, so a rare edge pixel may move the other way.
+                darker[slot] += usize::from(pooled[0] < plain[0]);
                 brighter[slot] += usize::from(pooled[0] > plain[0] + 3);
             }
         }
         assert!(brighter[0] > 500, "{brighter:?}");
+        assert!(darker.iter().all(|&count| count <= 8), "{darker:?}");
         assert_eq!(
             brighter[0], brighter[1],
             "view-space lights pool where world-space ones do"
