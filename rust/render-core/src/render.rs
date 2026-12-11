@@ -3750,9 +3750,9 @@ impl Renderer {
                     pass.set_index_buffer(cap.indices.slice(..), wgpu::IndexFormat::Uint32);
                     pass.draw_indexed(0..cap.index_count, 0, 0..1);
                 }
-                // An opaque backdrop lies under the surfaces and caps before
-                // FXAA, and the glow over them, as the viewer's scene pass
-                // and composite draw them.
+                // An opaque background lies under the surfaces and caps
+                // before FXAA, and the glow over them, as the viewer's scene
+                // pass and composite draw them; its floor follows the edges.
                 if let Some((pipelines, _, Some(group))) = &scene_output {
                     pass.set_bind_group(3, group, &[]);
                     for pipeline in [&pipelines.backdrop, &pipelines.glow].into_iter().flatten() {
@@ -3777,6 +3777,21 @@ impl Renderer {
                         pass.set_bind_group(2, object, &[]);
                         pass.set_vertex_buffer(0, stroke.segments.slice(..));
                         pass.draw(0..8, 0..stroke.count);
+                    }
+                }
+                // The viewer's floor and pool are overlay meshes drawn after
+                // its edges: over the backdrop, the edges and, depth-tested
+                // against the surfaces' biased depth, the part's lowest
+                // pixels.
+                if let Some((pipelines, _, Some(group))) = &scene_output
+                    && let Some(floor) = &pipelines.floor
+                {
+                    pass.set_bind_group(1, &state.default_material, &[]);
+                    pass.set_bind_group(2, &state.identity_object, &[]);
+                    pass.set_bind_group(3, group, &[]);
+                    for pipeline in floor {
+                        pass.set_pipeline(pipeline);
+                        pass.draw(0..3, 0..1);
                     }
                 }
             }
@@ -9119,8 +9134,9 @@ mod tests {
             .enumerate()
         {
             if covered[3] == 255 {
-                // FXAA filters the floor with the model's silhouette, as the
-                // viewer's does, so only an edge pixel moves, and by little.
+                // The floor draws over the frame depth-tested against the
+                // surfaces, as the viewer's overlay does, so only a
+                // silhouette pixel by the floor moves, and by little.
                 model += 1;
                 moved += usize::from(plain != grounded);
                 assert!(
@@ -9312,6 +9328,64 @@ mod tests {
             covered += usize::from(grounded[3] > plain[3]);
         }
         assert!(covered > 1000, "the floor's layers cover {covered} pixels");
+    }
+
+    /// The viewer draws its floor as an overlay after FXAA and the edges,
+    /// depth-tested against the surfaces: its contact shadow darkens the
+    /// outer half of the strokes along the part's floor-side silhouette (and,
+    /// where the surfaces' edge bias puts them behind it, their lowest
+    /// pixels), and nothing higher up the part.
+    #[test]
+    fn the_floor_draws_over_the_edges_and_the_lowest_surface_pixels() {
+        let mut renderer =
+            pollster::block_on(Renderer::new(wgpu::PowerPreference::HighPerformance)).expect("GPU");
+        let mut options = ground_options(None, true);
+        options.lines = true;
+        let bare = render_test_scene(&mut renderer, cube_with_edges(false), options.clone());
+        options.ground = Some(crate::GroundOptions {
+            light: None,
+            ..floor_only()
+        });
+        let grounded = render_test_scene(&mut renderer, cube_with_edges(false), options);
+        let coverage = render_test_scene(
+            &mut renderer,
+            cube_with_edges(false),
+            ground_options(None, false),
+        );
+        let width = bare.width as usize;
+        let height = bare.height as usize;
+        let mut strokes_darkened = 0;
+        for x in 0..width {
+            let column = |y: usize| y * width + x;
+            let Some(lowest) = (0..height)
+                .rev()
+                .find(|&y| pixels(&coverage)[column(y)][3] == 255)
+            else {
+                continue;
+            };
+            for y in 0..height {
+                let (bare, grounded) = (pixels(&bare)[column(y)], pixels(&grounded)[column(y)]);
+                let sum = |pixel: [u8; 4]| {
+                    pixel[..3]
+                        .iter()
+                        .map(|&channel| u32::from(channel))
+                        .sum::<u32>()
+                };
+                let darkened = sum(grounded) + 12 < sum(bare);
+                if pixels(&coverage)[column(y)][3] == 255 {
+                    if y + 2 < lowest {
+                        assert_eq!(bare, grounded, "the floor stays off model pixel ({x}, {y})");
+                    }
+                } else if y > lowest && y <= lowest + 2 {
+                    strokes_darkened += usize::from(darkened);
+                }
+            }
+        }
+        assert!(
+            strokes_darkened > 50,
+            "{strokes_darkened} stroke pixels under the contact shadow"
+        );
+        renderer.destroy();
     }
 
     #[test]

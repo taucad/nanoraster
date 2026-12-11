@@ -321,7 +321,12 @@ const sizes = {
 // and backdrop-glow entry points and their blended pipeline variants. Admit
 // exactly the measured deltas; headroom and compressor allowances are
 // unchanged.
-const ceilings = { raw: 2_584_953, gzip9: 1_148_392, brotli11: 934_844 };
+// Floor drawn over the frame after the edges (Rust 1.99.1, Node 22.23.5,
+// 2026-12-11): same-host main 6e96681 2,583,548 / 1,153,924 / 937,808 ->
+// 2,586,739 / 1,154,615 / 938,236 (+3,191 / +691 / +428). The bytes are the
+// depth-tested floor and pool entry points and their pipelines. Admit exactly
+// the measured deltas; headroom and compressor allowances are unchanged.
+const ceilings = { raw: 2_588_144, gzip9: 1_149_083, brotli11: 935_272 };
 
 // `raw` is the artifact and is measured exactly on each build; the ceiling
 // covers the measured host variation without a percentage allowance.

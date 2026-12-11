@@ -1,11 +1,12 @@
 // The backdrop and output composite for an opaque or gradient background or a
 // ground, built only for requests that ask for one. An opaque backdrop is the
-// Tau viewer's scene pass: the background, with its floor composite
-// (`ground-shadow-composite.ts`) and light pool (`ground-light-pool.ts`),
-// lies under the display-transformed surfaces in linear light (`fs_backdrop`)
-// and the glow screen-blends over them (`fs_backdrop_glow`), before FXAA and
-// the edges, so anti-aliased silhouettes blend with what is behind them as the
-// viewer's do. A translucent background keeps the transparent canvas's page
+// Tau viewer's scene pass: the background lies under the display-transformed
+// surfaces in linear light (`fs_backdrop`) and the glow screen-blends over
+// them (`fs_backdrop_glow`), before FXAA and the edges, so anti-aliased
+// silhouettes blend with what is behind them as the viewer's do. Its floor
+// composite (`ground-shadow-composite.ts`) and light pool
+// (`ground-light-pool.ts`) are overlay meshes drawn after the edges,
+// depth-tested against the surfaces (`fs_floor`, `fs_pool`). A translucent background keeps the transparent canvas's page
 // composite: the frame over the background in display sRGB, as `fs_output`,
 // the floor under it, then the glow, as `fs_output_glow`.
 
@@ -137,18 +138,15 @@ fn layer_over(under: vec4<f32>, layer: Layer) -> vec4<f32> {
         layer.opacity + under.a * (1.0 - layer.opacity));
 }
 
-// The floor composite at a pixel, over `under` (premultiplied linear). Over
-// an opaque background it is the viewer's: the floor light, area shadow and
-// seam mixed over the backdrop in display sRGB, then handed to the linear
-// frame as one colour and the alpha that lands on its luminance. Over
-// transparency the layers stack as premultiplied display colour in the
-// encoded domain, as `over_background` blends.
-fn ground_over(position: vec2<f32>, point: vec3<f32>, behind: vec4<f32>, under: vec4<f32>) -> vec4<f32> {
+// The floor's three layers at a world point on it, as opacities with their
+// fades: x = the floor light, y = the area shadow, z = the seam; all zero off
+// the floor quad.
+fn floor_layers(point: vec3<f32>) -> vec3<f32> {
     let local = point - floor_center();
     let up = scene_output.up.xyz;
     let coordinates = vec2<f32>(dot(local, scene_output.across.xyz), dot(local, scene_output.along.xyz));
     if (max(abs(coordinates.x), abs(coordinates.y)) > scene_output.sides.z) {
-        return under;
+        return vec3<f32>(0.0);
     }
     let facing = abs(dot(normalize(scene_output.eye.xyz - point), up));
     let grazing = smoothstep(0.03, 0.2, facing);
@@ -167,21 +165,20 @@ fn ground_over(position: vec2<f32>, point: vec3<f32>, behind: vec4<f32>, under: 
     let outside = abs(coordinates) - half_extents + radius;
     let distance = max(length(max(outside, vec2<f32>(0.0))) + min(max(outside.x, outside.y), 0.0) - radius, 0.0);
     let light = scene_output.light.a * exp(-pow(distance / scene_output.footprint.z, 2.0)) * light_grazing;
+    return vec3<f32>(light, area, contact);
+}
+
+fn has_layers(layers: vec3<f32>) -> bool {
+    return layers.x > 0.0 || layers.y > 0.0 || layers.z > 0.0;
+}
+
+// The floor over an opaque backdrop, the viewer's composite: the layers mixed
+// over the backdrop in display sRGB, then handed to the linear frame as one
+// colour (straight, linear) and the alpha that lands on its luminance.
+fn floor_layer(position: vec2<f32>, layers: vec3<f32>, behind: vec4<f32>) -> vec4<f32> {
     let shadow = scene_output.shadow.rgb;
     let lit = scene_output.light.rgb;
-    if (light <= 0.0 && area <= 0.0 && contact <= 0.0) {
-        return under;
-    }
-    if (behind.a < 1.0) {
-        var layers = layer_over(vec4<f32>(0.0), Layer(lit, light));
-        layers = layer_over(layers, Layer(shadow, area));
-        layers = layer_over(layers, Layer(shadow, contact));
-        let encoded = select(srgb_encode(under.rgb / under.a) * under.a, vec3<f32>(0.0), under.a == 0.0);
-        let alpha = layers.a + under.a * (1.0 - layers.a);
-        let mixed = min(layers.rgb + encoded * (1.0 - layers.a), vec3<f32>(1.0));
-        return vec4<f32>(srgb_decode(mixed / max(alpha, 0.000001)) * alpha, alpha);
-    }
-    let mixed_target = mix(mix(mix(behind.rgb, lit, light), shadow, area), shadow, contact) + (pixel_noise(position) - 0.5) / 255.0;
+    let mixed_target = mix(mix(mix(behind.rgb, lit, layers.x), shadow, layers.y), shadow, layers.z) + (pixel_noise(position) - 0.5) / 255.0;
     let behind_linear = luminance(srgb_decode(behind.rgb));
     let target_linear = luminance(srgb_decode(saturate(mixed_target)));
     let shadow_linear = srgb_decode(shadow);
@@ -191,10 +188,33 @@ fn ground_over(position: vec2<f32>, point: vec3<f32>, behind: vec4<f32>, under: 
         (target_linear - behind_linear) / max(luminance(light_linear) - behind_linear, 0.00001),
         (behind_linear - target_linear) / max(behind_linear - luminance(shadow_linear), 0.00001),
         darkens));
-    if (alpha <= 0.0) {
+    return vec4<f32>(select(light_linear, shadow_linear, darkens), alpha);
+}
+
+// The floor composite at a pixel, over `under` (premultiplied linear). Over
+// an opaque background it is the viewer's (`floor_layer`). Over transparency
+// the layers stack as premultiplied display colour in the encoded domain, as
+// `over_background` blends.
+fn ground_over(position: vec2<f32>, point: vec3<f32>, behind: vec4<f32>, under: vec4<f32>) -> vec4<f32> {
+    let layers = floor_layers(point);
+    if (!has_layers(layers)) {
         return under;
     }
-    return vec4<f32>(mix(under.rgb, select(light_linear, shadow_linear, darkens), alpha), under.a);
+    if (behind.a < 1.0) {
+        let shadow = scene_output.shadow.rgb;
+        var stacked = layer_over(vec4<f32>(0.0), Layer(scene_output.light.rgb, layers.x));
+        stacked = layer_over(stacked, Layer(shadow, layers.y));
+        stacked = layer_over(stacked, Layer(shadow, layers.z));
+        let encoded = select(srgb_encode(under.rgb / under.a) * under.a, vec3<f32>(0.0), under.a == 0.0);
+        let alpha = stacked.a + under.a * (1.0 - stacked.a);
+        let mixed = min(stacked.rgb + encoded * (1.0 - stacked.a), vec3<f32>(1.0));
+        return vec4<f32>(srgb_decode(mixed / max(alpha, 0.000001)) * alpha, alpha);
+    }
+    let layer = floor_layer(position, layers, behind);
+    if (layer.a <= 0.0) {
+        return under;
+    }
+    return vec4<f32>(mix(under.rgb, layer.rgb, layer.a), under.a);
 }
 
 // The pool of light from point and spot lights on the floor, added to the
@@ -234,18 +254,50 @@ fn floor_over(position: vec2<f32>, behind: vec4<f32>, under: vec4<f32>) -> vec4<
     return color;
 }
 
-// The opaque backdrop at a pixel, premultiplied linear: the background and,
-// with a ground, the floor and its pool over it. Its blend puts it under the
-// surfaces, `surface + backdrop·(1 − coverage)`, as the viewer's scene pass
-// draws the backdrop behind the model and restores it where nothing covers it.
+// The opaque background at a pixel, premultiplied linear. Its blend puts it
+// under the surfaces, `surface + backdrop·(1 − coverage)`, as the viewer's
+// scene pass draws the backdrop behind the model and restores it where nothing
+// covers it; the floor follows over the finished frame (`fs_floor`).
 @fragment
 fn fs_backdrop(in: ScreenOut) -> @location(0) vec4<f32> {
-    let background = scene_background(in.position.xy);
-    let under = vec4<f32>(background.rgb, 1.0);
-    if (OUTPUT_GROUND) {
-        return floor_over(in.position.xy, display_background(in.position.xy), under);
+    return vec4<f32>(scene_background(in.position.xy).rgb, 1.0);
+}
+
+// The floor and its pool over the finished frame, as the viewer's overlay
+// draws its floor quads after FXAA and the edges: at their own level,
+// depth-tested against the surfaces, whose edge bias lets the floor's contact
+// shadow over the part's lowest pixel rows, and over the edges on the
+// silhouette's floor side. Premultiplied linear for the `over` blend; the
+// pool adds.
+struct FloorOut {
+    @location(0) color: vec4<f32>,
+    @builtin(frag_depth) depth: f32,
+}
+
+@fragment
+fn fs_floor(in: ScreenOut) -> FloorOut {
+    let floor = floor_point(in.position.xy, scene_output.up.w + 0.00002 * scene_output.sides.w);
+    if (floor.w > 1.0) {
+        discard;
     }
-    return under;
+    let layers = floor_layers(floor.xyz);
+    if (!has_layers(layers)) {
+        discard;
+    }
+    let layer = floor_layer(in.position.xy, layers, display_background(in.position.xy));
+    if (layer.a <= 0.0) {
+        discard;
+    }
+    return FloorOut(vec4<f32>(layer.rgb * layer.a, layer.a), floor.w);
+}
+
+@fragment
+fn fs_pool(in: ScreenOut) -> FloorOut {
+    let pool = floor_point(in.position.xy, scene_output.up.w + 0.00003 * scene_output.sides.w);
+    if (bitcast<u32>(scene_output.eye.w) == 0u || pool.w > 1.0) {
+        discard;
+    }
+    return FloorOut(vec4<f32>(pool_over(pool.xyz, vec4<f32>(0.0, 0.0, 0.0, 1.0)).rgb, 0.0), pool.w);
 }
 
 // The light sources' bloom, tone-mapped, for the screen blend over the frame
