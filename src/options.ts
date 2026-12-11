@@ -1181,13 +1181,14 @@ const bloomKeys = new Set(['strength', 'radius']);
 const gradientKeys = new Set(['kind', 'angle', 'stops']);
 
 /** Each ground part's keys and inclusive bounds, as render-core admits them. */
-const groundParts = {
-  shadow: { opacity: [0, 1], gamma: [0.1, 10] },
-  contact: { opacity: [0, 1] },
-  light: { color: undefined, opacity: [0, 1], falloff: [0.01, 100], minFalloff: [0, 10], extent: [0, 10] },
-  occlusion: { strength: [0, 1], falloff: [0.001, 10], upward: [0, 1] },
-  pool: { exposure: [0, 100], strength: [0, 4], extent: [0.01, 10] },
-} as const;
+const groundParts: Readonly<Record<string, Readonly<Record<string, readonly [number, number] | undefined>>>> =
+  {
+    shadow: { opacity: [0, 1], gamma: [0.1, 10] },
+    contact: { opacity: [0, 1] },
+    light: { color: undefined, opacity: [0, 1], falloff: [0.01, 100], minFalloff: [0, 10], extent: [0, 10] },
+    occlusion: { strength: [0, 1], falloff: [0.001, 10], upward: [0, 1] },
+    pool: { exposure: [0, 100], strength: [0, 4], extent: [0.01, 10] },
+  };
 
 const groundRanges = { grounded: [0, 1], floating: [0, 10], horizonFade: [0.1, 90] } as const;
 
