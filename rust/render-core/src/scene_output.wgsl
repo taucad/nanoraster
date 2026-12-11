@@ -37,7 +37,9 @@ fn scene_background(position: vec2<f32>) -> vec4<f32> {
     var value = scene_output.stops[0];
     for (var i = 1u; i < bitcast<u32>(scene_output.gradient.w); i++) {
         let start = stop_offset(i - 1u);
-        value = mix(value, scene_output.stops[i], clamp((t - start) / max(stop_offset(i) - start, 0.000001), 0.0, 1.0));
+        // A positive span keeps its own width; coincident stops step.
+        let width = stop_offset(i) - start;
+        value = mix(value, scene_output.stops[i], clamp((t - start) / select(0.000001, width, width > 0.0), 0.0, 1.0));
     }
     let display = value.rgb / max(value.a, 0.000001) + (pixel_noise(position) - 0.5) / 255.0;
     return vec4<f32>(srgb_decode(display), value.a);

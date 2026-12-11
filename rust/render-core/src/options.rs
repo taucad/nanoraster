@@ -371,8 +371,10 @@ pub struct GradientStopRequest {
 #[serde(deny_unknown_fields)]
 pub struct GradientRequest {
     kind: String,
-    #[serde(default, deserialize_with = "present_number")]
-    angle: Option<f32>,
+    // Read at full precision and reduced before narrowing, so a large angle
+    // keeps its direction.
+    #[serde(default, deserialize_with = "present")]
+    angle: Option<f64>,
     stops: Vec<GradientStopRequest>,
 }
 
@@ -445,7 +447,9 @@ fn resolve_background(
                 )));
             }
             let resolved = BackgroundGradient {
-                angle: gradient.angle.unwrap_or(180.0),
+                angle: gradient
+                    .angle
+                    .map_or(180.0, |angle| angle.rem_euclid(360.0) as f32),
                 stops: gradient
                     .stops
                     .iter()
@@ -2074,6 +2078,12 @@ mod tests {
         .expect("batch gradient");
         let batch = batch.background_gradient.expect("batch gradient resolved");
         assert_eq!(batch.angle, 90.0);
+        // A large angle is reduced before it narrows to f32, keeping its direction.
+        let (turned, _) = resolve(
+            r#"{"format":"raw","background":{"kind":"linear","angle":360000090,"stops":[{"offset":0,"color":[1,1,1,1]},{"offset":1,"color":[0,0,0,1]}]}}"#,
+        )
+        .expect("large angle");
+        assert_eq!(turned.background_gradient.expect("turned").angle, 90.0);
         assert!(batch.is_opaque());
         let stop = |offset: &str, color: &str| format!(r#"{{"offset":{offset},"color":{color}}}"#);
         let white = "[1,1,1,1]";

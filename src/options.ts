@@ -1897,7 +1897,8 @@ const validateBackground = (background: unknown, name = 'background'): void => {
     background !== undefined &&
     (!isUnknownArray(background) ||
       background.length !== 4 ||
-      background.some(
+      // `Array.from` reads holes as `undefined`, which `some` would skip.
+      Array.from(background).some(
         (channel) => typeof channel !== 'number' || !Number.isFinite(channel) || channel < 0 || channel > 1,
       ))
   ) {

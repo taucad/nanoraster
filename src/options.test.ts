@@ -194,6 +194,11 @@ describe('image request serialization', () => {
         { kind: 'linear', stops: [stop, { offset: 1, color: 'red' }] },
         'background.stops[1].color must be #RRGGBB',
       ],
+      [
+        // oxlint-disable-next-line unicorn/no-new-array -- a sparse colour on purpose.
+        { kind: 'linear', stops: [stop, { offset: 1, color: new Array(4) }] },
+        'background.stops[1].color must contain four channels',
+      ],
     ] as const) {
       expect(() =>
         toImageRequestJson({ format: 'raw', background: value } as unknown as RenderImageOptions),
