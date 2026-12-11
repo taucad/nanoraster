@@ -455,8 +455,8 @@ impl BackgroundGradient {
 }
 
 /// The Tau viewer's grounded floor under the visible surfaces: a soft area
-/// shadow baked once per visible set, a contact seam, a floor light, ground
-/// occlusion on the model, and an optional pool of light from point and spot
+/// shadow baked per visible set and reused by consecutive views that share it,
+/// a contact seam, a floor light, ground occlusion on the model, and an optional pool of light from point and spot
 /// lights. Defaults are the viewer's dark colour scheme.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GroundOptions {

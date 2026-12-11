@@ -66,22 +66,17 @@ impl SceneOutput {
             },
             count: None,
         });
-        let texture = |binding, sample_type| wgpu::BindGroupLayoutEntry {
+        let texture = |binding| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::FRAGMENT,
             ty: wgpu::BindingType::Texture {
-                sample_type,
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
                 view_dimension: wgpu::TextureViewDimension::D2,
                 multisampled: false,
             },
             count: None,
         };
-        let filterable = wgpu::TextureSampleType::Float { filterable: true };
-        entries.extend([
-            texture(9, filterable),
-            texture(10, filterable),
-            texture(11, wgpu::TextureSampleType::Depth),
-        ]);
+        entries.extend([texture(9), texture(10)]);
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("scene output"),
             entries: &entries,

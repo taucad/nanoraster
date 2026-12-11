@@ -2804,8 +2804,7 @@ impl Renderer {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: DEPTH_FORMAT,
-            // The ground's output composite depth-tests its floor against it.
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
         });
         let ao_targets = ao_extent.map(|(ao_width, ao_height)| {
@@ -3275,10 +3274,6 @@ impl Renderer {
                         wgpu::BindGroupEntry {
                             binding: 10,
                             resource: wgpu::BindingResource::TextureView(contact),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 11,
-                            resource: wgpu::BindingResource::TextureView(&targets.depth_view),
                         },
                     ]);
                 }
@@ -9381,6 +9376,21 @@ mod tests {
                 .bake(&hidden)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn a_ground_with_every_layer_off_leaves_the_backdrop_undithered() {
+        let mut renderer =
+            pollster::block_on(Renderer::new(wgpu::PowerPreference::HighPerformance)).expect("GPU");
+        let off = crate::GroundOptions {
+            shadow: None,
+            contact: None,
+            light: None,
+            ..floor_only()
+        };
+        let plain = render_test_scene(&mut renderer, cube_scene(), ground_options(None, true));
+        let floor = render_test_scene(&mut renderer, cube_scene(), ground_options(Some(off), true));
+        assert_eq!(pixels(&floor), pixels(&plain));
     }
 
     #[test]

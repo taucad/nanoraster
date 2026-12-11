@@ -41,7 +41,6 @@ struct SceneOutput {
 @group(3) @binding(8) var<uniform> scene_output: SceneOutput;
 @group(3) @binding(9) var ground_area: texture_2d<f32>;
 @group(3) @binding(10) var ground_contact: texture_2d<f32>;
-@group(3) @binding(11) var scene_depth: texture_depth_2d;
 
 override OUTPUT_GRADIENT: bool = false;
 override OUTPUT_GLOW: bool = false;
@@ -164,6 +163,9 @@ fn ground_over(position: vec2<f32>, point: vec3<f32>, behind: vec4<f32>, under: 
     let light = scene_output.light.a * exp(-pow(distance / scene_output.footprint.z, 2.0)) * light_grazing;
     let shadow = scene_output.shadow.rgb;
     let lit = scene_output.light.rgb;
+    if (light <= 0.0 && area <= 0.0 && contact <= 0.0) {
+        return under;
+    }
     if (behind.a < 1.0) {
         var layers = layer_over(vec4<f32>(0.0), Layer(lit, light));
         layers = layer_over(layers, Layer(shadow, area));
@@ -211,8 +213,7 @@ fn pool_over(point: vec3<f32>, under: vec4<f32>) -> vec4<f32> {
     return vec4<f32>(under.rgb + pool, under.a + max(pool.r, max(pool.g, pool.b)) * (1.0 - under.a));
 }
 
-// The floor and its pool over `under`, when the floor at this pixel passes
-// (`front`) or fails the depth test against the frame.
+// The floor and its pool over `under`.
 fn floor_over(position: vec2<f32>, behind: vec4<f32>, under: vec4<f32>) -> vec4<f32> {
     let diagonal = scene_output.sides.w;
     let floor = floor_point(position, scene_output.up.w + 0.00002 * diagonal);
@@ -232,18 +233,12 @@ fn fs_output_scene(in: ScreenOut) -> @location(0) vec4<f32> {
     var background = scene_background(in.position.xy);
     var color: vec4<f32>;
     if (OUTPUT_GROUND) {
-        // The floor draws after the model, depth-tested against it: under the
-        // frame where the frame is nearer, over it where the floor is.
-        let behind = display_background(in.position.xy);
-        let depth = textureLoad(scene_depth, vec2<i32>(in.position.xy), 0);
-        let floor = floor_point(in.position.xy, scene_output.up.w + 0.00002 * scene_output.sides.w);
-        if (floor.w < depth) {
-            color = floor_over(in.position.xy, behind, over_scene_background(in, background));
-        } else {
-            let under = floor_over(in.position.xy, behind,
-                vec4<f32>(background.rgb * background.a, background.a));
-            color = over_scene_background(in, vec4<f32>(under.rgb / max(under.a, 0.000001), under.a));
-        }
+        // The floor lies under the whole frame, as the backdrop does: it sits
+        // at or below the part's lowest point, and transparent surfaces and
+        // lines, which write no depth, stay in front of it.
+        let under = floor_over(in.position.xy, display_background(in.position.xy),
+            vec4<f32>(background.rgb * background.a, background.a));
+        color = over_scene_background(in, vec4<f32>(under.rgb / max(under.a, 0.000001), under.a));
     } else {
         color = over_scene_background(in, background);
     }

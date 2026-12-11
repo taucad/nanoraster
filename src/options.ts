@@ -319,8 +319,8 @@ export type RenderBloom = {
 /**
  * The Tau viewer's grounded floor under the visible surfaces: a soft area
  * shadow, a contact seam, a floor light and ground occlusion, with an
- * optional pool of light from point and spot lights. The shadow is baked once
- * per visible set, and the floor fades out as the camera nears its plane.
+ * optional pool of light from point and spot lights. Consecutive views with
+ * one visible set share a bake, and the floor fades out as the camera nears its plane.
  * Defaults are the viewer's dark colour scheme. `ground: true` takes them all.
  *
  * @public
