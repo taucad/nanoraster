@@ -57,6 +57,10 @@ struct Prim {
 @group(3) @binding(3) var composite_scene: texture_2d<f32>;
 @group(3) @binding(4) var ao_scene: texture_2d<f32>;
 @group(3) @binding(5) var ao_view_depth: texture_2d<f32>;
+// Light-source emission (`fs_mesh_emission`) and its bloom, while a visible
+// light source draws; otherwise an empty texture no entry point reads.
+@group(3) @binding(6) var emission_scene: texture_2d<f32>;
+@group(3) @binding(7) var glow_scene: texture_2d<f32>;
 
 struct Object {
     model: mat4x4<f32>,
@@ -118,8 +122,37 @@ fn material_fresnel(f0: vec3<f32>, f90: vec3<f32>, cosine: f32, iridescence: f32
     return mix(regular, film_fresnel(prim.iridescence.y, cosine, thickness, f0), iridescence);
 }
 
+// A surface's shaded colour and its emission term (emissive colour times
+// strength times map), which the light-source target keeps.
+struct Shaded {
+    color: vec4<f32>,
+    emission: vec3<f32>,
+}
+
 @fragment
 fn fs_mesh(in: MeshOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
+    return shade_mesh(in, front_facing).color;
+}
+
+struct MeshEmissionOut {
+    @location(0) color: vec4<f32>,
+    @location(1) emission: vec4<f32>,
+}
+
+// The Tau viewer's emissive target: only light sources write their emission,
+// by the peak channel against the threshold so a saturated lamp of any hue
+// counts. Glass and blended surfaces own nothing here unless they emit
+// themselves, so a source behind them keeps its emission (the target blends
+// source-over with alpha 0 or 1); every other surface replaces what it covers.
+@fragment
+fn fs_mesh_emission(in: MeshOut, @builtin(front_facing) front_facing: bool) -> MeshEmissionOut {
+    let shaded = shade_mesh(in, front_facing);
+    let source = step(frame.display.z, max(shaded.emission.r, max(shaded.emission.g, shaded.emission.b)));
+    let owner = select(1.0, 0.0, prim.transmission.x > 0.0 || prim.pbr.z == 2.0);
+    return MeshEmissionOut(shaded.color, vec4<f32>(shaded.emission * source, max(owner, source)));
+}
+
+fn shade_mesh(in: MeshOut, front_facing: bool) -> Shaded {
     let is_front = front_facing == (in.model_scale.w > 0.0);
     let geometric_n = normalize(select(-in.view_normal, in.view_normal, is_front));
     let n = mapped_normal(in, geometric_n, 2u, prim.misc.x);
@@ -167,7 +200,7 @@ fn fs_mesh(in: MeshOut, @builtin(front_facing) front_facing: bool) -> @location(
     }
     if (prim.pbr.z == 1.0 && base.a < prim.pbr.w) { discard; }
     if (prim.pbr.z != 2.0) { base.a = 1.0; }
-    if (prim.anisotropy.w != 0.0) { return base; }
+    if (prim.anisotropy.w != 0.0) { return Shaded(base, vec3<f32>(0.0)); }
     let ior = prim.transmission.z;
     let ratio = (ior - 1.0) / (ior + 1.0);
     let dielectric_f0 = min(vec3<f32>(ratio * ratio) * spec_color, vec3<f32>(1.0)) * spec_weight;
@@ -244,7 +277,7 @@ fn fs_mesh(in: MeshOut, @builtin(front_facing) front_facing: bool) -> @location(
     // OPAQUE transmission replaces the pixel, including its coverage alpha;
     // only glTF BLEND composites with the surface behind it. Retain premultiplied
     // HDR in both cases (the blend pipeline performs that multiplication itself).
-    return vec4<f32>(select(color * base.a, color, prim.pbr.z == 2.0), base.a);
+    return Shaded(vec4<f32>(select(color * base.a, color, prim.pbr.z == 2.0), base.a), emission);
 }
 
 // The AO pass's MRT: view depth plus the shading normal `fs_mesh` uses (normal
@@ -318,7 +351,20 @@ fn reconstructed_ao(uv: vec2<f32>) -> f32 {
 @fragment
 fn fs_screen(in: ScreenOut) -> @location(0) vec4<f32> {
     let color = textureSampleLevel(composite_scene, scene_sampler, in.uv, 0.0);
-    let visibility = pow(reconstructed_ao(in.uv), frame.display.x);
+    return display_surface(color, pow(reconstructed_ao(in.uv), frame.display.x));
+}
+
+// Emitted light is not occluded: AO lifts toward 1 by the emitted share of
+// the pixel's luminance, the Tau viewer's `mix(ao, 1, lum(emitted) / lum(colour))`.
+@fragment
+fn fs_screen_emission(in: ScreenOut) -> @location(0) vec4<f32> {
+    let color = textureSampleLevel(composite_scene, scene_sampler, in.uv, 0.0);
+    let emitted = textureSampleLevel(emission_scene, scene_sampler, in.uv, 0.0).rgb;
+    let share = clamp(dot(emitted, FXAA_LUMA) / max(dot(color.rgb, FXAA_LUMA), 0.0001), 0.0, 1.0);
+    return display_surface(color, mix(pow(reconstructed_ao(in.uv), frame.display.x), 1.0, share));
+}
+
+fn display_surface(color: vec4<f32>, visibility: f32) -> vec4<f32> {
     let display = tone_map(color.rgb / max(color.a, 0.000001), frame.exposure,
         bitcast<u32>(frame.display.y)) * visibility;
     // Premultiplied linear over a transparent clear, as the viewer composes
@@ -421,6 +467,22 @@ fn srgb_encode(color: vec3<f32>) -> vec3<f32> {
 // transparency.
 @fragment
 fn fs_output(in: ScreenOut) -> @location(0) vec4<f32> {
+    return over_background(in);
+}
+
+// The light sources' bloom, tone-mapped and screen-blended over the finished
+// frame and its background, as the Tau viewer adds its glow after the page.
+// Over transparency the halo carries its own coverage, its peak channel.
+@fragment
+fn fs_output_glow(in: ScreenOut) -> @location(0) vec4<f32> {
+    let frame_color = over_background(in);
+    let glow = tone_map(textureSampleLevel(glow_scene, scene_sampler, in.uv, 0.0).rgb, frame.exposure,
+        bitcast<u32>(frame.display.y));
+    let coverage = max(glow.r, max(glow.g, glow.b));
+    return vec4<f32>(frame_color.rgb * (1.0 - glow) + glow, frame_color.a + coverage * (1.0 - frame_color.a));
+}
+
+fn over_background(in: ScreenOut) -> vec4<f32> {
     let color = textureLoad(composite_scene, vec2<i32>(in.position.xy), 0);
     let background = frame.background;
     if (color.a == 1.0 || color.a == 0.0 || background.a == 0.0) {

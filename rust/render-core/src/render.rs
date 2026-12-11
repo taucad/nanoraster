@@ -94,6 +94,8 @@ struct GpuMesh {
     transmission: bool,
     constant_attributes: bool,
     alpha_blend: bool,
+    /// Peak emissive channel times strength; zero for unlit materials.
+    emission_peak: f32,
     center: Vec3,
     indices: wgpu::Buffer,
     index_count: u32,
@@ -162,8 +164,32 @@ struct PipelinePair {
     mip: wgpu::RenderPipeline,
     cap: wgpu::RenderPipeline,
     line: wgpu::RenderPipeline,
+    /// `line` for the surface pass, beside the light-source target when it is drawn.
+    surface_line: wgpu::RenderPipeline,
     fxaa: wgpu::RenderPipeline,
     output: wgpu::RenderPipeline,
+}
+
+/// Which light-source passes a view draws. All stay off unless a visible
+/// light source draws.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct EmissionPasses {
+    /// The emission target, which the AO lift and the bloom read.
+    target: bool,
+    /// AO keeps the emitted share of each pixel.
+    lift: bool,
+    /// The bloom chain and its composite.
+    glow: bool,
+}
+
+impl EmissionPasses {
+    fn new(source: bool, ao: bool, bloom: bool) -> Self {
+        Self {
+            target: source && (ao || bloom),
+            lift: source && ao,
+            glow: source && bloom,
+        }
+    }
 }
 
 struct AoPipelines {
@@ -235,6 +261,10 @@ struct SizedTargets {
     transmission: bool,
     ao: Option<AoTargets>,
     composite_view: Option<wgpu::TextureView>,
+    /// Light-source emission, while a visible light source draws with AO or bloom.
+    emission_view: Option<wgpu::TextureView>,
+    /// The bloom chain, while a visible light source draws with bloom.
+    bloom: Option<crate::bloom::BloomTargets>,
     depth_view: wgpu::TextureView,
     resolve_texture: wgpu::Texture,
     resolve_view: wgpu::TextureView,
@@ -259,6 +289,10 @@ impl Drop for SizedTargets {
         ];
         if let Some(composite) = &self.composite_view {
             views.push(composite);
+        }
+        views.extend(&self.emission_view);
+        if let Some(bloom) = &self.bloom {
+            views.extend(bloom.views());
         }
         if let Some(ao) = &self.ao {
             views.extend([
@@ -317,6 +351,22 @@ fn validate_target_extent(
         )));
     }
     Ok(())
+}
+
+/// The light-source emission target, HDR like the viewer's emissive MRT.
+fn emission_target(device: &wgpu::Device, size: wgpu::Extent3d) -> wgpu::TextureView {
+    device
+        .create_texture(&wgpu::TextureDescriptor {
+            label: Some("light-source emission"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: HDR_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        })
+        .create_view(&wgpu::TextureViewDescriptor::default())
 }
 
 fn composite_target(device: &wgpu::Device, size: wgpu::Extent3d) -> wgpu::TextureView {
@@ -431,6 +481,7 @@ struct DeviceState {
     /// Keyed on `line_width_px` bits and whether wireframe bias is needed.
     pipelines: Vec<(u64, PipelinePair)>,
     ao_pipelines: Option<AoPipelines>,
+    bloom_pipelines: Option<crate::bloom::BloomPipelines>,
     /// Last-used target set, keyed on (width, height).
     targets: Option<SizedTargets>,
 }
@@ -991,6 +1042,8 @@ fn frame_uniform(camera: CameraState, options: &RenderOptions) -> [f32; FRAME_FL
     ]);
     // The AO passes apply the visibility exponent before denoising, as GTAO does.
     data[FRAME_SECTION_TAIL + 8] = 1.0;
+    // The light-source threshold `fs_mesh_emission` gates emission with.
+    data[FRAME_SECTION_TAIL + 10] = options.emitter_threshold;
     data[FRAME_SECTION_TAIL + 9] = f32::from_bits(match options.tone_mapping {
         crate::ToneMapping::Neutral => 0u32,
         crate::ToneMapping::Aces => 1,
@@ -1111,6 +1164,7 @@ fn create_pipeline_pair(
     line_width_px: f32,
     wireframe: bool,
     features: ShaderFeatures,
+    emission: EmissionPasses,
 ) -> PipelinePair {
     let position_layout = wgpu::VertexBufferLayout {
         array_stride: 12,
@@ -1137,6 +1191,21 @@ fn create_pipeline_pair(
         blend: Some(wgpu::BlendState::ALPHA_BLENDING),
         write_mask: wgpu::ColorWrites::ALL,
     });
+    // The light-source target blends source-over (three's `NormalBlending`):
+    // its alpha is 0 for glass and blended surfaces that emit nothing, else 1.
+    let emission_target = |write_mask| {
+        Some(wgpu::ColorTargetState {
+            format: HDR_FORMAT,
+            blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+            write_mask,
+        })
+    };
+    // Edges drawn among the surfaces, for glass to refract, leave the
+    // light-source target alone.
+    let surface_line_targets = [
+        color_target.clone(),
+        emission_target(wgpu::ColorWrites::empty()),
+    ];
     // Edges blend over the surfaces without writing depth, like the viewer's.
     let line_depth_state = Some(wgpu::DepthStencilState {
         format: DEPTH_FORMAT,
@@ -1212,7 +1281,11 @@ fn create_pipeline_pair(
             },
             fragment: Some(wgpu::FragmentState {
                 module: shader,
-                entry_point: Some("fs_mesh"),
+                entry_point: Some(if emission.target {
+                    "fs_mesh_emission"
+                } else {
+                    "fs_mesh"
+                }),
                 compilation_options: wgpu::PipelineCompilationOptions {
                     constants: &[
                         ("TEXTURE_MASK", f64::from(features.texture_mask)),
@@ -1224,11 +1297,14 @@ fn create_pipeline_pair(
                     ],
                     ..Default::default()
                 },
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: HDR_FORMAT,
-                    blend: blend.then_some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
+                targets: &[
+                    Some(wgpu::ColorTargetState {
+                        format: HDR_FORMAT,
+                        blend: blend.then_some(wgpu::BlendState::ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    }),
+                    emission_target(wgpu::ColorWrites::ALL),
+                ][..if emission.target { 2 } else { 1 }],
             }),
             primitive: wgpu::PrimitiveState {
                 topology: wgpu::PrimitiveTopology::TriangleList,
@@ -1253,31 +1329,39 @@ fn create_pipeline_pair(
 
     // ponytail: pipelines compiled sequentially on purpose — llvmpipe SIGSEGVs
     // under concurrent pipeline compilation (bevy #13708).
-    let line = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("line"),
-        layout: Some(pipeline_layout),
-        vertex: wgpu::VertexState {
-            module: shader,
-            entry_point: Some("vs_line"),
-            compilation_options: Default::default(),
-            buffers: &[Some(segment_layout.clone())],
-        },
-        fragment: Some(wgpu::FragmentState {
-            module: shader,
-            entry_point: Some("fs_line"),
-            compilation_options: Default::default(),
-            targets: std::slice::from_ref(&color_target),
-        }),
-        primitive: wgpu::PrimitiveState {
-            topology: wgpu::PrimitiveTopology::TriangleStrip,
-            cull_mode: None,
-            ..Default::default()
-        },
-        depth_stencil: line_depth_state,
-        multisample,
-        multiview_mask: None,
-        cache: None,
-    });
+    let make_line = |targets: &[Option<wgpu::ColorTargetState>]| {
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("line"),
+            layout: Some(pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: shader,
+                entry_point: Some("vs_line"),
+                compilation_options: Default::default(),
+                buffers: &[Some(segment_layout.clone())],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: shader,
+                entry_point: Some("fs_line"),
+                compilation_options: Default::default(),
+                targets,
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleStrip,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: line_depth_state.clone(),
+            multisample,
+            multiview_mask: None,
+            cache: None,
+        })
+    };
+    let line = make_line(std::slice::from_ref(&color_target));
+    let surface_line = if emission.target {
+        make_line(&surface_line_targets)
+    } else {
+        line.clone()
+    };
 
     let cap_layout = wgpu::VertexBufferLayout {
         array_stride: 60,
@@ -1363,12 +1447,31 @@ fn create_pipeline_pair(
         blend_mesh,
         constant_mesh,
         constant_blend_mesh,
-        screen: fullscreen("HDR display transform", "fs_screen", HDR_FORMAT, true),
+        screen: fullscreen(
+            "HDR display transform",
+            if emission.lift {
+                "fs_screen_emission"
+            } else {
+                "fs_screen"
+            },
+            HDR_FORMAT,
+            true,
+        ),
         mip: fullscreen("transmission mip", "fs_mip", HDR_FORMAT, false),
         fxaa: fullscreen("surface FXAA", "fs_fxaa", HDR_FORMAT, true),
-        output: fullscreen("output composite", "fs_output", COLOR_FORMAT, false),
+        output: fullscreen(
+            "output composite",
+            if emission.glow {
+                "fs_output_glow"
+            } else {
+                "fs_output"
+            },
+            COLOR_FORMAT,
+            false,
+        ),
         cap,
         line,
+        surface_line,
     }
 }
 
@@ -1897,6 +2000,26 @@ impl DeviceState {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 7,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
         let scene_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -1978,6 +2101,7 @@ impl DeviceState {
             pipeline_layout,
             pipelines: Vec::new(),
             ao_pipelines: None,
+            bloom_pipelines: None,
             targets: None,
         })
     }
@@ -2006,6 +2130,11 @@ impl Renderer {
     /// Destroys the GPU device now instead of waiting for GC/drop. Later plan
     /// calls fail with a `gpu:` error; bindings gate disposed handles above
     /// this layer.
+    #[cfg(test)]
+    pub(crate) fn device_and_queue(&self) -> (&wgpu::Device, &wgpu::Queue) {
+        (&self.state.device, &self.state.queue)
+    }
+
     pub fn destroy(&self) {
         self.state.device.destroy();
     }
@@ -2146,6 +2275,7 @@ impl Renderer {
                             transparent: primitive.material.transparent(),
                             transmission: primitive.material.transmission[0] > 0.0,
                             alpha_blend: primitive.material.alpha_mode == 2.0,
+                            emission_peak: primitive.material.emission_peak(),
                             center,
                             surface_attributes: device.create_buffer_init(
                                 &wgpu::util::BufferInitDescriptor {
@@ -2367,12 +2497,16 @@ impl Renderer {
         line_width_px: f32,
         wireframe: bool,
         features: ShaderFeatures,
+        emission: EmissionPasses,
     ) -> usize {
         let key = u64::from(line_width_px.to_bits() << 1 | u32::from(wireframe))
             | (u64::from(features.texture_mask) << 32)
             // The texture mask uses bits 32..49 (17 material map slots).
             | (u64::from(features.clearcoat) << 49)
-            | (u64::from(features.anisotropy_sheen) << 50);
+            | (u64::from(features.anisotropy_sheen) << 50)
+            | (u64::from(emission.target) << 51)
+            | (u64::from(emission.glow) << 52)
+            | (u64::from(emission.lift) << 53);
         if let Some(index) = self
             .state
             .pipelines
@@ -2394,6 +2528,7 @@ impl Renderer {
             line_width_px,
             wireframe,
             features,
+            emission,
         );
         self.state.pipelines.push((key, pair));
         self.state.pipelines.len() - 1
@@ -2426,6 +2561,7 @@ impl Renderer {
         transmission: bool,
         ao_scale: Option<f32>,
         transparency: bool,
+        emission: EmissionPasses,
     ) {
         let ao_extent = ao_scale.map(|scale| crate::ao_extent(width, height, scale));
         if let Some(targets) = &mut self.state.targets
@@ -2440,6 +2576,24 @@ impl Renderer {
                 }
                 targets.composite_view =
                     transparency.then(|| composite_target(&self.state.device, targets.extent));
+            }
+            if targets.emission_view.is_some() != emission.target {
+                if let Some(old) = targets.emission_view.take() {
+                    old.texture().destroy();
+                }
+                targets.emission_view = emission
+                    .target
+                    .then(|| emission_target(&self.state.device, targets.extent));
+            }
+            if targets.bloom.is_some() != emission.glow {
+                if let Some(old) = targets.bloom.take() {
+                    for view in old.views() {
+                        view.texture().destroy();
+                    }
+                }
+                targets.bloom = emission
+                    .glow
+                    .then(|| crate::bloom::BloomTargets::new(&self.state.device, width, height));
             }
             return;
         }
@@ -2602,6 +2756,10 @@ impl Renderer {
             transmission,
             ao: ao_targets,
             composite_view,
+            emission_view: emission.target.then(|| emission_target(device, extent)),
+            bloom: emission
+                .glow
+                .then(|| crate::bloom::BloomTargets::new(device, width, height)),
             depth_view: depth_texture.create_view(&wgpu::TextureViewDescriptor::default()),
             resolve_view: resolve_texture.create_view(&wgpu::TextureViewDescriptor::default()),
             resolve_texture,
@@ -2669,6 +2827,17 @@ impl Renderer {
         let ao_active = !opaque.is_empty() && options.ao.is_some_and(|ao| ao.intensity > 0.0);
         let has_transparency = !transparent.is_empty();
         let has_transmission = transparent.iter().any(|(_, _, mesh)| mesh.transmission);
+        // The viewer adds its emission target and glow only while a visible
+        // material is a light source, so other scenes keep their passes.
+        let emission = EmissionPasses::new(
+            opaque
+                .iter()
+                .map(|(_, mesh)| mesh)
+                .chain(transparent.iter().map(|(_, _, mesh)| mesh))
+                .any(|mesh| mesh.emission_peak >= options.emitter_threshold),
+            ao_active,
+            options.bloom.is_some(),
+        );
         validate_target_extent(options.width, options.height, &self.state.device.limits())?;
         self.ensure_targets(
             options.width,
@@ -2679,9 +2848,14 @@ impl Renderer {
                 .filter(|_| ao_active)
                 .map(|ao| ao.resolution_scale),
             has_transparency,
+            emission,
         );
         if ao_active {
             self.ensure_ao_pipelines(scene.features.texture_mask);
+        }
+        if emission.glow && self.state.bloom_pipelines.is_none() {
+            self.counters.pipeline_sets += 1;
+            self.state.bloom_pipelines = Some(crate::bloom::pipelines(&self.state.device));
         }
         // Bias surfaces only when line geometry actually draws this view:
         // enabled model edges that survive `visiblePrimitives`, or a section
@@ -2704,7 +2878,7 @@ impl Renderer {
             || presentation.boundary.is_some()
             || presentation.open_chains.is_some();
         let pipeline_index =
-            self.ensure_pipelines(line_width_px(options), wireframe, scene.features);
+            self.ensure_pipelines(line_width_px(options), wireframe, scene.features, emission);
         self.state.select_environment(&options.lighting);
         let slot = self
             .state
@@ -2732,9 +2906,17 @@ impl Renderer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("render"),
             });
+        // Only the passes after the surfaces read the emission and its glow;
+        // the surface passes write the emission target.
+        let emission_view = targets.emission_view.as_ref().unwrap_or(&state.empty_scene);
+        let glow_view = targets
+            .bloom
+            .as_ref()
+            .map_or(&state.empty_scene, crate::bloom::BloomTargets::glow);
         let scene_group = |opaque: &wgpu::TextureView,
                            composite: &wgpu::TextureView,
-                           ao: &wgpu::TextureView| {
+                           ao: &wgpu::TextureView,
+                           post: bool| {
             state.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("capture material resources"),
                 layout: &state.scene_layout,
@@ -2767,12 +2949,37 @@ impl Renderer {
                             &state.empty_scene
                         }),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: wgpu::BindingResource::TextureView(if post {
+                            emission_view
+                        } else {
+                            &state.empty_scene
+                        }),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 7,
+                        resource: wgpu::BindingResource::TextureView(if post {
+                            glow_view
+                        } else {
+                            &state.empty_scene
+                        }),
+                    },
                 ],
             })
         };
-        let empty_resources = scene_group(&state.empty_scene, &state.empty_scene, &state.empty_ao);
-        let transmission_resources =
-            scene_group(&targets.opaque_mips, &state.empty_scene, &state.empty_ao);
+        let empty_resources = scene_group(
+            &state.empty_scene,
+            &state.empty_scene,
+            &state.empty_ao,
+            false,
+        );
+        let transmission_resources = scene_group(
+            &targets.opaque_mips,
+            &state.empty_scene,
+            &state.empty_ao,
+            false,
+        );
         // Each surface draws once. Transmission samples the retained opaque
         // HDR image; compositing precedes the sole display transform.
         for stage in 0..if has_transparency { 2 } else { 1 } {
@@ -2792,7 +2999,8 @@ impl Renderer {
             }
             if stage == 1 && has_transmission {
                 for levels in targets.opaque_levels.windows(2) {
-                    let resources = scene_group(&levels[0], &state.empty_scene, &state.empty_ao);
+                    let resources =
+                        scene_group(&levels[0], &state.empty_scene, &state.empty_ao, false);
                     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: Some("transmission mip"),
                         #[cfg(all(feature = "bench", not(target_arch = "wasm32")))]
@@ -2816,29 +3024,41 @@ impl Renderer {
                     pass.draw(0..3, 0..1);
                 }
             }
+            let surface_ops = wgpu::Operations {
+                load: if stage == 0 {
+                    wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+                } else {
+                    wgpu::LoadOp::Load
+                },
+                store: wgpu::StoreOp::Store,
+            };
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some(if stage == 0 {
                     "opaque HDR"
                 } else {
                     "transmission and alpha"
                 }),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: if stage == 0 {
-                        &targets.opaque_view
-                    } else {
-                        targets.composite_view.as_ref().expect("transparent target")
-                    },
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: if stage == 0 {
-                            wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+                color_attachments: &[
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: if stage == 0 {
+                            &targets.opaque_view
                         } else {
-                            wgpu::LoadOp::Load
+                            targets.composite_view.as_ref().expect("transparent target")
                         },
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: surface_ops,
+                    }),
+                    targets
+                        .emission_view
+                        .as_ref()
+                        .map(|view| wgpu::RenderPassColorAttachment {
+                            view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: surface_ops,
+                        }),
+                ][..if emission.target { 2 } else { 1 }],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &targets.depth_view,
                     depth_ops: Some(wgpu::Operations {
@@ -2884,7 +3104,7 @@ impl Renderer {
                     draw_surface(&mut pass, instance, mesh);
                 }
                 if has_transmission && options.lines {
-                    pass.set_pipeline(&pair.line);
+                    pass.set_pipeline(&pair.surface_line);
                     draw_lines(&mut pass, scene, options);
                 }
             } else {
@@ -3045,6 +3265,22 @@ impl Renderer {
                 pass.draw(0..3, 0..1);
             }
         }
+        if let (Some(bloom), Some(bloom_targets), Some(emission_view)) =
+            (&options.bloom, &targets.bloom, &targets.emission_view)
+        {
+            crate::bloom::encode(
+                &state.device,
+                &state.queue,
+                &mut encoder,
+                state
+                    .bloom_pipelines
+                    .as_ref()
+                    .expect("bloom pipelines ensured above"),
+                bloom_targets,
+                emission_view,
+                bloom,
+            );
+        }
         let final_resources = scene_group(
             &state.empty_scene,
             if has_transparency {
@@ -3056,6 +3292,7 @@ impl Renderer {
                 .ao
                 .as_ref()
                 .map_or(&state.empty_ao, |ao| &ao.full_view),
+            true,
         );
         // The viewer's presentation: display-transformed surfaces (and section
         // caps), FXAA over them, then the analytically covered edges, and the
@@ -3069,10 +3306,18 @@ impl Renderer {
             }),
             stencil_ops: None,
         });
-        let filter_resources =
-            scene_group(&state.empty_scene, &targets.display_view, &state.empty_ao);
-        let output_resources =
-            scene_group(&state.empty_scene, &targets.opaque_view, &state.empty_ao);
+        let filter_resources = scene_group(
+            &state.empty_scene,
+            &targets.display_view,
+            &state.empty_ao,
+            false,
+        );
+        let output_resources = scene_group(
+            &state.empty_scene,
+            &targets.opaque_view,
+            &state.empty_ao,
+            true,
+        );
         for (label, view, resources) in [
             ("display transform", &targets.display_view, &final_resources),
             (
@@ -5888,6 +6133,165 @@ mod tests {
 
     /// A cube with its edges as a line primitive; `hidden` keeps the three edges that meet at the
     /// corner facing away from a camera in the +X/+Z quadrant.
+    /// A grey cube with edges, a small lamp in front of it, and a filament
+    /// inside a glass box: light sources in both surface passes.
+    fn lamp_scene() -> glb::Scene {
+        let mut scene = cube_with_edges(false);
+        let cube = scene.meshes[0].primitives[0].clone();
+        let emissive = Material {
+            emissive: [2.0, 1.0, 0.5, 0.0],
+            ..cube.material.clone()
+        };
+        for (index, material) in [
+            emissive,
+            Material {
+                base_color: [1.0; 4],
+                roughness: 0.0,
+                transmission: [1.0, 0.0, 1.5, 0.0],
+                ..cube.material.clone()
+            },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            scene.meshes.push(glb::MeshAsset {
+                source_index: index + 1,
+                manifold: None,
+                primitives: vec![glb::Primitive {
+                    material,
+                    ..cube.clone()
+                }],
+            });
+        }
+        for (mesh_index, scale, x) in [(1, 0.2, 0.5), (1, 0.08, -0.5), (2, 0.25, -0.5)] {
+            let model = Mat4::from_scale_rotation_translation(
+                Vec3::splat(scale),
+                glam::Quat::IDENTITY,
+                Vec3::new(x, x, 1.4),
+            );
+            scene.instances.push(glb::MeshInstance {
+                source_node_index: scene.instances.len(),
+                mesh_index,
+                model,
+                normal_matrix: model.inverse().transpose(),
+            });
+        }
+        scene.bounds = Some(([-1.0; 3], [1.0, 1.0, 1.65]));
+        scene
+    }
+
+    fn lamp_options() -> RenderOptions {
+        RenderOptions {
+            lines: true,
+            background: Some([0.0, 0.0, 0.0, 1.0]),
+            ..physical_options()
+        }
+    }
+
+    #[test]
+    fn light_sources_glow_over_the_frame_and_keep_their_emission_under_ao() {
+        let mut renderer =
+            pollster::block_on(Renderer::new(wgpu::PowerPreference::HighPerformance)).expect("GPU");
+        let render = |renderer: &mut Renderer, options: RenderOptions| {
+            render_test_scene(renderer, lamp_scene(), options).rgba
+        };
+        let unlit_sources = RenderOptions {
+            emitter_threshold: 100.0,
+            ..lamp_options()
+        };
+        let plain = render(&mut renderer, unlit_sources.clone());
+        // Without a source, bloom adds no pass and no pixel.
+        let targets = renderer.counters().target_allocations;
+        assert_eq!(
+            render(
+                &mut renderer,
+                RenderOptions {
+                    bloom: Some(crate::Bloom::default()),
+                    ..unlit_sources
+                }
+            ),
+            plain
+        );
+        assert_eq!(renderer.counters().target_allocations, targets);
+        // AO lifts toward 1 by the emitted share: lighter on the lamp, never
+        // darker beyond FXAA's rounding at its silhouette.
+        let lifted = render(&mut renderer, lamp_options());
+        assert!(
+            lifted
+                .iter()
+                .zip(&plain)
+                .all(|(a, b)| a.saturating_add(1) >= *b)
+        );
+        assert!(lifted.iter().zip(&plain).any(|(a, b)| a > b));
+        // Without AO the emission target is not drawn and nothing changes.
+        let no_ao = RenderOptions {
+            ao: None,
+            ..lamp_options()
+        };
+        assert_eq!(
+            render(&mut renderer, no_ao.clone()),
+            render(
+                &mut renderer,
+                RenderOptions {
+                    emitter_threshold: 100.0,
+                    ..no_ao
+                }
+            )
+        );
+        // The glow reaches over the black page, beyond the model, and is
+        // brighter near the lamp than across the frame.
+        let glowing = render(
+            &mut renderer,
+            RenderOptions {
+                bloom: Some(crate::Bloom::default()),
+                ..lamp_options()
+            },
+        );
+        let luma = |image: &[u8], x: usize, y: usize| {
+            let pixel = &image[(y * 96 + x) * 4..][..3];
+            u32::from(pixel[0]) + u32::from(pixel[1]) + u32::from(pixel[2])
+        };
+        assert_eq!(luma(&plain, 1, 1), 0);
+        assert!(luma(&glowing, 1, 1) > 0);
+        assert!(luma(&glowing, 72, 30) > luma(&plain, 72, 30));
+        assert!(luma(&glowing, 72, 30) > luma(&glowing, 30, 90));
+        // A stronger, wider bloom adds more light.
+        let strong = render(
+            &mut renderer,
+            RenderOptions {
+                bloom: Some(crate::Bloom {
+                    strength: 2.0,
+                    radius: 1.0,
+                }),
+                ..lamp_options()
+            },
+        );
+        assert!(luma(&strong, 1, 1) > luma(&glowing, 1, 1));
+        // Over transparency the halo carries its own coverage.
+        let transparent = render(
+            &mut renderer,
+            RenderOptions {
+                bloom: Some(crate::Bloom::default()),
+                background: None,
+                ..lamp_options()
+            },
+        );
+        assert!(transparent[(96 + 1) * 4 + 3] > 0);
+        // Bloom comes and goes on one target set, deterministically.
+        assert_eq!(render(&mut renderer, lamp_options()), lifted);
+        assert_eq!(
+            render(
+                &mut renderer,
+                RenderOptions {
+                    bloom: Some(crate::Bloom::default()),
+                    ..lamp_options()
+                },
+            ),
+            glowing
+        );
+        renderer.take_uncaptured().expect("no uncaptured GPU error");
+    }
+
     fn cube_with_edges(hidden: bool) -> glb::Scene {
         let mut scene = cube_scene();
         let corners = scene.meshes[0].primitives[0].positions.clone();
@@ -7462,7 +7866,14 @@ mod tests {
             pollster::block_on(Renderer::new(wgpu::PowerPreference::HighPerformance))
                 .expect("renderer");
         for transparency in [false, true, false, true] {
-            renderer.ensure_targets(320, 240, false, Some(0.5), transparency);
+            renderer.ensure_targets(
+                320,
+                240,
+                false,
+                Some(0.5),
+                transparency,
+                EmissionPasses::default(),
+            );
             let targets = renderer.state.targets.as_ref().unwrap();
             let transient = |view: &wgpu::TextureView| {
                 view.texture()
@@ -7634,7 +8045,7 @@ mod tests {
         let mut renderer =
             pollster::block_on(Renderer::new(wgpu::PowerPreference::HighPerformance))
                 .expect("renderer");
-        renderer.ensure_targets(768, 432, false, None, false);
+        renderer.ensure_targets(768, 432, false, None, false, EmissionPasses::default());
         let ledger = profile::ledger(renderer.state.targets.as_ref().expect("targets"));
         assert_eq!(
             ledger["readbackBytes"].as_array().unwrap().len(),
@@ -7674,7 +8085,7 @@ mod tests {
                 .collect()
         };
 
-        renderer.ensure_targets(768, 433, false, Some(0.5), false);
+        renderer.ensure_targets(768, 433, false, Some(0.5), false, EmissionPasses::default());
         let ledger = profile::ledger(renderer.state.targets.as_ref().expect("targets"));
         let expected = [
             ("AO view depth", 768, 433, "R32Float"),
@@ -7701,7 +8112,7 @@ mod tests {
             .unwrap();
         assert_eq!(normal["logicalBytes"], 768 * 433 * 2);
 
-        renderer.ensure_targets(768, 433, false, None, false);
+        renderer.ensure_targets(768, 433, false, None, false, EmissionPasses::default());
         let ledger = profile::ledger(renderer.state.targets.as_ref().expect("targets"));
         assert!(
             ao_targets(&ledger).is_empty(),
@@ -7715,35 +8126,68 @@ mod tests {
             pollster::block_on(Renderer::new(wgpu::PowerPreference::HighPerformance))
                 .expect("renderer");
 
-        let first = renderer.ensure_pipelines(2.0, true, ShaderFeatures::default());
+        let first = renderer.ensure_pipelines(
+            2.0,
+            true,
+            ShaderFeatures::default(),
+            EmissionPasses::default(),
+        );
         assert_eq!(
-            renderer.ensure_pipelines(2.0, true, ShaderFeatures::default()),
+            renderer.ensure_pipelines(
+                2.0,
+                true,
+                ShaderFeatures::default(),
+                EmissionPasses::default()
+            ),
             first
         );
         assert_eq!(renderer.counters.pipeline_sets, 1);
         assert_ne!(
-            renderer.ensure_pipelines(2.0, false, ShaderFeatures::default()),
+            renderer.ensure_pipelines(
+                2.0,
+                false,
+                ShaderFeatures::default(),
+                EmissionPasses::default()
+            ),
             first
         );
-        let second = renderer.ensure_pipelines(4.0, true, ShaderFeatures::default());
+        let second = renderer.ensure_pipelines(
+            4.0,
+            true,
+            ShaderFeatures::default(),
+            EmissionPasses::default(),
+        );
         assert_ne!(first, second);
         assert_eq!(renderer.counters.pipeline_sets, 3);
         let extras = ShaderFeatures {
             anisotropy_sheen: true,
             ..ShaderFeatures::default()
         };
-        let active = renderer.ensure_pipelines(2.0, true, extras);
+        let active = renderer.ensure_pipelines(2.0, true, extras, EmissionPasses::default());
         assert_ne!(active, first);
-        assert_eq!(renderer.ensure_pipelines(2.0, true, extras), active);
         assert_eq!(
-            renderer.ensure_pipelines(2.0, true, ShaderFeatures::default()),
+            renderer.ensure_pipelines(2.0, true, extras, EmissionPasses::default()),
+            active
+        );
+        assert_eq!(
+            renderer.ensure_pipelines(
+                2.0,
+                true,
+                ShaderFeatures::default(),
+                EmissionPasses::default()
+            ),
             first
         );
         assert_eq!(renderer.counters.pipeline_sets, 4);
 
         // Fill past the cap: the oldest entry is evicted, the cache stays bounded.
         for width in 0..MAX_CACHED_PIPELINE_PAIRS as u32 {
-            renderer.ensure_pipelines(8.0 + width as f32, true, ShaderFeatures::default());
+            renderer.ensure_pipelines(
+                8.0 + width as f32,
+                true,
+                ShaderFeatures::default(),
+                EmissionPasses::default(),
+            );
         }
         assert_eq!(renderer.state.pipelines.len(), MAX_CACHED_PIPELINE_PAIRS);
         assert!(
@@ -7754,23 +8198,23 @@ mod tests {
                 .any(|(key, _)| *key == u64::from(2.0f32.to_bits() << 1 | 1))
         );
 
-        renderer.ensure_targets(320, 240, false, None, false);
+        renderer.ensure_targets(320, 240, false, None, false, EmissionPasses::default());
         assert_eq!(renderer.counters.target_allocations, 1);
-        renderer.ensure_targets(320, 240, false, None, false);
+        renderer.ensure_targets(320, 240, false, None, false, EmissionPasses::default());
         assert_eq!(renderer.counters.target_allocations, 1);
-        renderer.ensure_targets(640, 480, false, None, false);
+        renderer.ensure_targets(640, 480, false, None, false, EmissionPasses::default());
         assert_eq!(renderer.counters.target_allocations, 2);
         // The retention guard keeps ordinary sizes and evicts oversized ones.
         renderer.trim_targets();
         assert!(renderer.state.targets.is_some());
-        renderer.ensure_targets(4096, 4096, false, None, false);
+        renderer.ensure_targets(4096, 4096, false, None, false, EmissionPasses::default());
         renderer.trim_targets();
         assert!(renderer.state.targets.is_none());
         // Nothing retained: trimming again is a no-op.
         renderer.trim_targets();
         assert!(renderer.state.targets.is_none());
 
-        renderer.ensure_targets(640, 480, false, None, false);
+        renderer.ensure_targets(640, 480, false, None, false, EmissionPasses::default());
         let targets = renderer.state.targets.as_ref().expect("targets");
         assert_eq!(targets.readback.len(), 1);
         assert_eq!(targets.unpadded_bytes_per_row, 640 * 4);
@@ -7778,7 +8222,7 @@ mod tests {
             targets.padded_bytes_per_row % wgpu::COPY_BYTES_PER_ROW_ALIGNMENT,
             0
         );
-        renderer.ensure_targets(640, 480, false, Some(0.5), false);
+        renderer.ensure_targets(640, 480, false, Some(0.5), false, EmissionPasses::default());
         assert!(
             renderer
                 .state
@@ -7789,10 +8233,10 @@ mod tests {
                 .is_some()
         );
         assert_eq!(renderer.counters.target_allocations, 5);
-        renderer.ensure_targets(640, 480, false, Some(0.5), false);
+        renderer.ensure_targets(640, 480, false, Some(0.5), false, EmissionPasses::default());
         assert_eq!(renderer.counters.target_allocations, 5);
         // A new AO resolution scale is a new estimate extent.
-        renderer.ensure_targets(640, 480, false, Some(1.0), false);
+        renderer.ensure_targets(640, 480, false, Some(1.0), false, EmissionPasses::default());
         assert_eq!(renderer.counters.target_allocations, 6);
         assert_eq!(
             renderer

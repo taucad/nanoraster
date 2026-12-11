@@ -141,6 +141,39 @@ describe('image request serialization', () => {
     }
   });
 
+  it('should serialize emitters and bloom and reject malformed values by name', () => {
+    for (const bloom of [true, false, {}, { strength: 2, radius: 1 }] as const) {
+      const emitters = { threshold: 1.5 };
+      expect(parse(toImageRequestJson({ format: 'raw', emitters, bloom }))).toEqual({
+        format: 'raw',
+        emitters,
+        bloom,
+      });
+      expect(
+        parse(toImagesRequestJson({ format: 'raw', emitters, bloom, views: [{ id: 'front' }] })),
+      ).toEqual({
+        format: 'raw',
+        emitters,
+        bloom,
+        views: [{ id: 'front' }],
+      });
+    }
+    for (const [options, message] of [
+      [{ emitters: null }, 'emitters must be an object'],
+      [{ emitters: { threshold: -1 } }, 'emitters.threshold must be between 0 and 65504'],
+      [{ emitters: { lights: true } }, 'emitters'],
+      [{ bloom: null }, 'bloom must be a boolean or an object'],
+      [{ bloom: 'on' }, 'bloom must be a boolean or an object'],
+      [{ bloom: { strength: 4 } }, 'bloom.strength must be between 0 and 3'],
+      [{ bloom: { radius: Number.NaN } }, 'bloom.radius'],
+      [{ bloom: { threshold: 0 } }, 'bloom'],
+    ] as const) {
+      expect(() =>
+        toImageRequestJson({ format: 'raw', ...options } as unknown as RenderImageOptions),
+      ).toThrow(message);
+    }
+  });
+
   it('should serialize every tone mapping operator and reject unknown ones by name', () => {
     for (const toneMapping of ['neutral', 'aces', 'linear', 'none'] as const) {
       expect(parse(toImageRequestJson({ format: 'raw', toneMapping }))).toEqual({

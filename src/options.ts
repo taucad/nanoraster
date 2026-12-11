@@ -221,6 +221,36 @@ export type RenderLightingRig = {
 export type RenderLighting = 'studio' | RenderLightingRig;
 
 /**
+ * What counts as a light source. A material is one when the peak channel of
+ * its emissive colour times its emissive strength reaches `threshold`; unlit
+ * materials never are. Light sources keep their emitted light under ambient
+ * occlusion and are the only surfaces that `bloom` spreads. Defaults are the
+ * Tau viewer's.
+ *
+ * @public
+ */
+export type RenderEmitters = {
+  /** Light-source threshold on the peak emissive channel times strength, from 0 to 65504. @default 0.6 */
+  readonly threshold?: number;
+};
+
+/**
+ * Selective bloom: three.js `BloomNode` over the emission of light
+ * sources alone, tone-mapped and screen-blended over the finished image and
+ * its background, as the Tau viewer draws its glow. Over a transparent
+ * background the halo carries its own coverage. It adds no pass while no
+ * visible material is a light source. Defaults are the Tau viewer's.
+ *
+ * @public
+ */
+export type RenderBloom = {
+  /** `BloomNode` strength, from 0 to 3. @default 0.8 */
+  readonly strength?: number;
+  /** `BloomNode` radius, from 0 to 1: how far the five blur levels' weights lean toward the widest. @default 0.4 */
+  readonly radius?: number;
+};
+
+/**
  * Screen-space ambient occlusion for contact shadows in opaque geometry: the
  * three.js GTAO estimator with an edge-aware denoise, configured like the Tau
  * viewer by default. Enabled by default; use intensity 0 to skip its render
@@ -490,6 +520,10 @@ type RenderImageSharedOptions = {
   readonly lighting?: RenderLighting;
   /** Opaque-surface contact shadows. Use intensity 0 to disable. @default enabled */
   readonly ao?: RenderAmbientOcclusion;
+  /** Light-source threshold, shared by AO and bloom. @default threshold 0.6 */
+  readonly emitters?: RenderEmitters;
+  /** Glow around light sources: `true` for the Tau viewer's values, or overrides. @default off */
+  readonly bloom?: boolean | RenderBloom;
   /**
    * Display transform from scene radiance to output colour, matching the three.js
    * operators: `'neutral'` (Khronos PBR Neutral), `'aces'` (ACES
@@ -795,6 +829,10 @@ export type StrictRenderImagesOptions<Options extends RenderImagesOptions> = NoE
   readonly views: StrictViews<Options['views']>;
   readonly lighting?: StrictLighting<Options['lighting']>;
   readonly ao?: NoExtraKeys<Options['ao'], RenderAmbientOcclusion>;
+  readonly emitters?: NoExtraKeys<Options['emitters'], RenderEmitters>;
+  readonly bloom?: Options['bloom'] extends RenderBloom
+    ? NoExtraKeys<Options['bloom'], RenderBloom>
+    : Options['bloom'];
   readonly visiblePrimitives?: StrictVisiblePrimitives<Options['visiblePrimitives']>;
   readonly sections?: StrictSections<Options['sections']>;
   readonly world?: StrictWorld<Options['world']>;
@@ -820,6 +858,8 @@ const singularKeys = new Set([
   'lighting',
   'ao',
   'toneMapping',
+  'emitters',
+  'bloom',
 ]);
 
 const pluralKeys = new Set([
@@ -840,6 +880,8 @@ const pluralKeys = new Set([
   'lighting',
   'ao',
   'toneMapping',
+  'emitters',
+  'bloom',
   'timings',
   'views',
 ]);
@@ -886,6 +928,10 @@ const environmentCardKeys = new Set([
   'rollDegrees',
 ]);
 
+const emittersKeys = new Set(['threshold']);
+
+const bloomKeys = new Set(['strength', 'radius']);
+
 const aoKeys = new Set([
   'radiusPixels',
   'intensity',
@@ -910,6 +956,15 @@ const worldKeys = new Set(['up', 'forward', 'unit']);
 const orbitKeys = new Set(['azimuth', 'elevation']);
 
 const worldAxes: readonly RenderWorldAxis[] = ['+x', '-x', '+y', '-y', '+z', '-z'];
+
+/** Inclusive bounds for `emitters.threshold`, the peak emissive channel times strength. @public */
+export const renderImageEmitterThresholdRange = [0, 65504] as const;
+
+/** Inclusive bounds for `bloom.strength`. @public */
+export const renderImageBloomStrengthRange = [0, 3] as const;
+
+/** Inclusive bounds for `bloom.radius`. @public */
+export const renderImageBloomRadiusRange = [0, 1] as const;
 
 /** Inclusive pixel bounds for image width and height. @public */
 export const renderImageDimensionRange = [16, 8192] as const;
@@ -1492,6 +1547,22 @@ const validateLighting = (lighting: unknown): void => {
   assertOptionalEnum(space, 'lighting.space', ['view', 'world']);
 };
 
+const validateEmission = (emitters: unknown, bloom: unknown): void => {
+  if (emitters !== undefined) {
+    if (!isRecord(emitters)) throw new TypeError('emitters must be an object');
+    assertKnownKeys(emitters, emittersKeys, 'emitters');
+    if (emitters['threshold'] !== undefined)
+      assertRange(emitters['threshold'], 'emitters.threshold', renderImageEmitterThresholdRange);
+  }
+  if (bloom === undefined || typeof bloom === 'boolean') return;
+  if (!isRecord(bloom)) throw new TypeError('bloom must be a boolean or an object');
+  assertKnownKeys(bloom, bloomKeys, 'bloom');
+  if (bloom['strength'] !== undefined)
+    assertRange(bloom['strength'], 'bloom.strength', renderImageBloomStrengthRange);
+  if (bloom['radius'] !== undefined)
+    assertRange(bloom['radius'], 'bloom.radius', renderImageBloomRadiusRange);
+};
+
 const validateAo = (ao: unknown): void => {
   if (ao === undefined) return;
   if (!isRecord(ao)) throw new TypeError('ao must be an object');
@@ -1655,6 +1726,7 @@ const validateCameraCommon = (options: CameraCommonOptions, annotated: boolean):
   validateBackground(options.lineColor, 'lineColor');
   validateLighting(options.lighting);
   validateAo(options.ao);
+  validateEmission(options.emitters, options.bloom);
   assertOptionalEnum(options.toneMapping, 'toneMapping', ['neutral', 'aces', 'linear', 'none']);
   validatePresentation(options);
 };
@@ -1702,6 +1774,8 @@ export const toImageRequestJson = (options: RenderImageOptions): string => {
     lighting: options.lighting,
     ao: options.ao,
     toneMapping: options.toneMapping,
+    emitters: options.emitters,
+    bloom: options.bloom,
   });
 };
 
@@ -1806,6 +1880,8 @@ export const toImagesRequestJson = (options: RenderImagesOptions): string => {
     lighting: options.lighting,
     ao: options.ao,
     toneMapping: options.toneMapping,
+    emitters: options.emitters,
+    bloom: options.bloom,
     timings: options.timings,
     views: normalizedViews,
   });

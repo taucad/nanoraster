@@ -14,6 +14,8 @@ export type {
   RenderImagesOptions,
   RenderImageView,
   RenderAmbientOcclusion,
+  RenderBloom,
+  RenderEmitters,
   RenderAnalyticEnvironment,
   RenderEnvironment,
   RenderEnvironmentCard,

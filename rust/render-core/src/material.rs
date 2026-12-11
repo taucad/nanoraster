@@ -146,6 +146,17 @@ impl Material {
         data
     }
 
+    /// The peak channel of the emissive colour times its strength, which the
+    /// light-source threshold compares. Unlit materials emit nothing, as
+    /// three's `MeshBasicMaterial` has no emissive term.
+    pub(crate) fn emission_peak(&self) -> f32 {
+        if self.anisotropy[3] == 0.0 {
+            self.emissive[0].max(self.emissive[1]).max(self.emissive[2])
+        } else {
+            0.0
+        }
+    }
+
     pub(crate) fn transparent(&self) -> bool {
         self.alpha_mode == 2.0 || self.transmission[0] > 0.0
     }
