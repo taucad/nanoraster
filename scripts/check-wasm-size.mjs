@@ -302,7 +302,13 @@ const sizes = {
 // request, the derivation and the shader's point and spot light terms. Admit
 // exactly the measured deltas; headroom and compressor allowances are
 // unchanged.
-const ceilings = { raw: 2_478_259, gzip9: 1_107_438, brotli11: 905_301 };
+// Gradient background (Rust 1.99.1, Node 22.23.5, 2026-12-11): same-host main
+// 8f0869d 2,476,495 / 1,112,607 / 908,880 -> 2,498,681 / 1,123,569 / 915,506
+// (+22,186 / +10,962 / +6,626). The bytes are the background union's request
+// types and validation, the gradient uniform and the scene-output shader
+// module with its pipeline variants. Admit exactly the measured deltas;
+// headroom and compressor allowances are unchanged.
+const ceilings = { raw: 2_500_445, gzip9: 1_118_400, brotli11: 911_927 };
 
 // `raw` is the artifact and is measured exactly on each build; the ceiling
 // covers the measured host variation without a percentage allowance.

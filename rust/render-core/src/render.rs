@@ -6437,19 +6437,14 @@ mod tests {
             .enumerate()
         {
             assert_eq!(shown[3], 255);
-            if flat[..3] == [255, 0, 0] {
-                for channel in 0..3 {
-                    let error = f64::from(shown[channel]) - expected(index / width, channel);
-                    // Half a step of dither, half a step of rounding.
-                    assert!(
-                        error.abs() <= 1.1,
-                        "row {} channel {channel}: {error}",
-                        index / width
-                    );
-                    dithered += usize::from(error.abs() > 0.5);
-                }
-            } else if flat[3] == 255 && flat[..3] == shown[..3] {
+            if flat[..3] != [255, 0, 0] {
                 continue;
+            }
+            for channel in 0..3 {
+                let error = f64::from(shown[channel]) - expected(index / width, channel);
+                // Half a step of dither, half a step of rounding.
+                assert!(error.abs() <= 1.1, "{index}/{channel}: {error}");
+                dithered += usize::from(error.abs() > 0.5);
             }
         }
         assert!(dithered > 0, "the dither reaches the output");
