@@ -325,8 +325,9 @@ describe('static agent documentation', () => {
     // the `never` fields that keep a preset and an analytic environment exclusive bring it to 1,007,152 on CI;
     // the `emitters` and `bloom` options, their two tables and three bounds bring it to 1,041,849 on CI;
     // point and spot lights and `emitters.lights`, the directional, point, spot and emitter-light
-    // tables in place of the light table, and four bounds bring it to 1,107,879 on CI.
-    expect(statSync(apiHtml).size).toBeLessThan(1_110_000);
+    // tables in place of the light table, and four bounds bring it to 1,107,879 on CI;
+    // `RenderColor`, the gradient and gradient-stop tables and one bound bring it to 1,129,381 on CI.
+    expect(statSync(apiHtml).size).toBeLessThan(1_132_000);
 
     const optionsHtml = readFileSync(apiHtml, 'utf8');
     expect(optionsHtml).toContain('aria-label="RenderImageOptions properties"');
