@@ -139,6 +139,10 @@ struct ShaderFeatures {
     anisotropy_sheen: bool,
     /// The view's ground darkens surfaces near its floor.
     ground_occlusion: bool,
+    /// Some primitive transmits light (`KHR_materials_transmission`).
+    transmission: bool,
+    /// Some primitive has a thin film (`KHR_materials_iridescence`).
+    iridescence: bool,
 }
 
 /// Scene handle: parsed CPU geometry plus its GPU buffers. The parsed half is
@@ -160,10 +164,7 @@ impl Scene {
 }
 
 struct PipelinePair {
-    mesh: wgpu::RenderPipeline,
-    blend_mesh: wgpu::RenderPipeline,
-    constant_mesh: wgpu::RenderPipeline,
-    constant_blend_mesh: wgpu::RenderPipeline,
+    surfaces: SurfacePipelines,
     screen: wgpu::RenderPipeline,
     mip: wgpu::RenderPipeline,
     cap: wgpu::RenderPipeline,
@@ -1297,6 +1298,151 @@ struct PipelineShaders<'a> {
     mesh: &'a wgpu::ShaderModule,
 }
 
+/// A pipeline pair's surface pipelines, opaque or blended and with per-vertex
+/// or constant attributes, each compiled on its first draw. A scene draws one
+/// or two of the four; compiling the uber-shader for the others costs seconds
+/// on a software adapter and nothing it renders.
+struct SurfacePipelines {
+    module: wgpu::ShaderModule,
+    layout: wgpu::PipelineLayout,
+    line_width_px: f32,
+    wireframe: bool,
+    features: ShaderFeatures,
+    emission: EmissionPasses,
+    /// By `blend | constant << 1`.
+    compiled: [std::sync::OnceLock<wgpu::RenderPipeline>; 4],
+}
+
+impl SurfacePipelines {
+    fn get(&self, device: &wgpu::Device, blend: bool, constant: bool) -> &wgpu::RenderPipeline {
+        self.compiled[usize::from(blend) | usize::from(constant) << 1]
+            .get_or_init(|| self.create(device, blend, constant))
+    }
+
+    fn create(&self, device: &wgpu::Device, blend: bool, constant: bool) -> wgpu::RenderPipeline {
+        let Self {
+            module,
+            layout,
+            line_width_px,
+            wireframe,
+            features,
+            emission,
+            ..
+        } = self;
+        let position_layout = wgpu::VertexBufferLayout {
+            array_stride: 12,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &wgpu::vertex_attr_array![0 => Float32x3],
+        };
+        let normal_layout = wgpu::VertexBufferLayout {
+            array_stride: 12,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &wgpu::vertex_attr_array![1 => Float32x3],
+        };
+        let surface_layout = wgpu::VertexBufferLayout {
+            array_stride: 64,
+            step_mode: if constant {
+                wgpu::VertexStepMode::Instance
+            } else {
+                wgpu::VertexStepMode::Vertex
+            },
+            attributes: &wgpu::vertex_attr_array![2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Float32x4],
+        };
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("mesh"),
+            layout: Some(layout),
+            vertex: wgpu::VertexState {
+                module,
+                entry_point: Some("vs_mesh"),
+                compilation_options: Default::default(),
+                buffers: &[
+                    Some(position_layout),
+                    Some(normal_layout),
+                    Some(surface_layout),
+                ],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module,
+                entry_point: Some("fs_mesh"),
+                compilation_options: wgpu::PipelineCompilationOptions {
+                    constants: &[
+                        ("TEXTURE_MASK", f64::from(features.texture_mask)),
+                        ("CLEARCOAT", f64::from(u32::from(features.clearcoat))),
+                        (
+                            "ANISOTROPY_SHEEN",
+                            f64::from(u32::from(features.anisotropy_sheen)),
+                        ),
+                        (
+                            "GROUND_OCCLUSION",
+                            f64::from(u32::from(features.ground_occlusion)),
+                        ),
+                        ("TRANSMISSION", f64::from(u32::from(features.transmission))),
+                        ("IRIDESCENCE", f64::from(u32::from(features.iridescence))),
+                    ],
+                    ..Default::default()
+                },
+                targets: &[
+                    Some(wgpu::ColorTargetState {
+                        format: HDR_FORMAT,
+                        blend: blend.then_some(wgpu::BlendState::ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    }),
+                    // The light-source target, source-over as in `create_pipeline_pair`.
+                    Some(wgpu::ColorTargetState {
+                        format: HDR_FORMAT,
+                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    }),
+                ][..if emission.target { 2 } else { 1 }],
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                // CAD solids are frequently marked doubleSided by the kernels.
+                cull_mode: None,
+                ..Default::default()
+            },
+            // Wireframe surfaces take a slope-scaled polygon offset (the classic CAD
+            // shaded+wireframe move) instead of lines being pulled forward: the edge
+            // quad is expanded in screen space at the segment's depth, so wherever it
+            // overhangs a nearer surface — grazing walls near silhouettes, bores,
+            // ridges seen edge-on — a constant line-side bias loses to the surface's
+            // depth gradient and the stroke gets chewed to a hairline. Pushing each
+            // surface back by its own screen-space depth slope covers that overhang at
+            // any resolution. The margin is the viewer's (`syncGltfSurfaceDepthBias`
+            // on WebGPU): half the stroke plus the half pixel by which a fragment's
+            // centre, where depth is tested, can sit past the stroke's edge, two
+            // constant steps, and no clamp. Surface-only renders use the unbiased
+            // state.
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(!blend),
+                depth_compare: Some(wgpu::CompareFunction::Less),
+                stencil: wgpu::StencilState::default(),
+                bias: if *wireframe {
+                    wgpu::DepthBiasState {
+                        constant: 2,
+                        // Any slope margin still lets a hidden edge lying just behind a
+                        // nearly coplanar face show through. The exact alternative is a
+                        // spine test (Cole & Finkelstein, "Two Fast Methods for
+                        // High-Quality Line Visibility", TVCG 2010): read the AO pass's
+                        // opaque depth in `fs_line` at the stroke's centre line and
+                        // discard when the surface is nearer, so the whole stroke width
+                        // takes its spine's visibility and this bias can drop to the
+                        // constant. It needs that depth pass whenever lines draw.
+                        slope_scale: line_width_px * 0.5 + 0.5,
+                        clamp: 0.0,
+                    }
+                } else {
+                    wgpu::DepthBiasState::default()
+                },
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        })
+    }
+}
+
 fn create_pipeline_pair(
     device: &wgpu::Device,
     shaders: PipelineShaders<'_>,
@@ -1306,16 +1452,6 @@ fn create_pipeline_pair(
     features: ShaderFeatures,
     emission: EmissionPasses,
 ) -> PipelinePair {
-    let position_layout = wgpu::VertexBufferLayout {
-        array_stride: 12,
-        step_mode: wgpu::VertexStepMode::Vertex,
-        attributes: &wgpu::vertex_attr_array![0 => Float32x3],
-    };
-    let normal_layout = wgpu::VertexBufferLayout {
-        array_stride: 12,
-        step_mode: wgpu::VertexStepMode::Vertex,
-        attributes: &wgpu::vertex_attr_array![1 => Float32x3],
-    };
     // Fat lines: one instance per segment carrying both endpoints; the vertex
     // shader expands each into a screen-space body quad plus two end rows
     // (8-vertex triangle strip) that `fs_line` covers analytically.
@@ -1354,118 +1490,9 @@ fn create_pipeline_pair(
         stencil: wgpu::StencilState::default(),
         bias: wgpu::DepthBiasState::default(),
     });
-    // Wireframe surfaces take a slope-scaled polygon offset (the classic CAD
-    // shaded+wireframe move) instead of lines being pulled forward: the edge
-    // quad is expanded in screen space at the segment's depth, so wherever it
-    // overhangs a nearer surface — grazing walls near silhouettes, bores,
-    // ridges seen edge-on — a constant line-side bias loses to the surface's
-    // depth gradient and the stroke gets chewed to a hairline. Pushing each
-    // surface back by its own screen-space depth slope covers that overhang at
-    // any resolution. The margin is the viewer's (`syncGltfSurfaceDepthBias`
-    // on WebGPU): half the stroke plus the half pixel by which a fragment's
-    // centre, where depth is tested, can sit past the stroke's edge, two
-    // constant steps, and no clamp. Surface-only renders use the unbiased
-    // state.
-    let mesh_depth_state = Some(wgpu::DepthStencilState {
-        format: DEPTH_FORMAT,
-        depth_write_enabled: Some(true),
-        depth_compare: Some(wgpu::CompareFunction::Less),
-        stencil: wgpu::StencilState::default(),
-        bias: if wireframe {
-            wgpu::DepthBiasState {
-                constant: 2,
-                // Any slope margin still lets a hidden edge lying just behind a
-                // nearly coplanar face show through. The exact alternative is a
-                // spine test (Cole & Finkelstein, "Two Fast Methods for
-                // High-Quality Line Visibility", TVCG 2010): read the AO pass's
-                // opaque depth in `fs_line` at the stroke's centre line and
-                // discard when the surface is nearer, so the whole stroke width
-                // takes its spine's visibility and this bias can drop to the
-                // constant. It needs that depth pass whenever lines draw.
-                slope_scale: line_width_px * 0.5 + 0.5,
-                clamp: 0.0,
-            }
-        } else {
-            wgpu::DepthBiasState::default()
-        },
-    });
     // Single-sample, as the viewer renders: surfaces take FXAA and edges
     // their analytic coverage instead of multisampling.
     let multisample = wgpu::MultisampleState::default();
-
-    let surface_layout = wgpu::VertexBufferLayout {
-        array_stride: 64,
-        step_mode: wgpu::VertexStepMode::Vertex,
-        attributes: &wgpu::vertex_attr_array![2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Float32x4],
-    };
-    let make_mesh = |blend: bool, constant: bool| {
-        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("mesh"),
-            layout: Some(pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: shaders.mesh,
-                entry_point: Some("vs_mesh"),
-                compilation_options: Default::default(),
-                buffers: &[
-                    Some(position_layout.clone()),
-                    Some(normal_layout.clone()),
-                    Some(wgpu::VertexBufferLayout {
-                        step_mode: if constant {
-                            wgpu::VertexStepMode::Instance
-                        } else {
-                            wgpu::VertexStepMode::Vertex
-                        },
-                        ..surface_layout.clone()
-                    }),
-                ],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: shaders.mesh,
-                entry_point: Some("fs_mesh"),
-                compilation_options: wgpu::PipelineCompilationOptions {
-                    constants: &[
-                        ("TEXTURE_MASK", f64::from(features.texture_mask)),
-                        ("CLEARCOAT", f64::from(u32::from(features.clearcoat))),
-                        (
-                            "ANISOTROPY_SHEEN",
-                            f64::from(u32::from(features.anisotropy_sheen)),
-                        ),
-                        (
-                            "GROUND_OCCLUSION",
-                            f64::from(u32::from(features.ground_occlusion)),
-                        ),
-                    ],
-                    ..Default::default()
-                },
-                targets: &[
-                    Some(wgpu::ColorTargetState {
-                        format: HDR_FORMAT,
-                        blend: blend.then_some(wgpu::BlendState::ALPHA_BLENDING),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    }),
-                    emission_target(wgpu::ColorWrites::ALL),
-                ][..if emission.target { 2 } else { 1 }],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                // CAD solids are frequently marked doubleSided by the kernels.
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: mesh_depth_state.clone().map(|mut state| {
-                state.depth_write_enabled = Some(!blend);
-                state
-            }),
-            multisample,
-            multiview_mask: None,
-            cache: None,
-        })
-    };
-
-    let mesh = make_mesh(false, false);
-    let blend_mesh = make_mesh(true, false);
-    let constant_mesh = make_mesh(false, true);
-    let constant_blend_mesh = make_mesh(true, true);
 
     // ponytail: pipelines compiled sequentially on purpose — llvmpipe SIGSEGVs
     // under concurrent pipeline compilation (bevy #13708).
@@ -1608,10 +1635,15 @@ fn create_pipeline_pair(
         })
     };
     PipelinePair {
-        mesh,
-        blend_mesh,
-        constant_mesh,
-        constant_blend_mesh,
+        surfaces: SurfacePipelines {
+            module: shaders.mesh.clone(),
+            layout: pipeline_layout.clone(),
+            line_width_px,
+            wireframe,
+            features,
+            emission,
+            compiled: Default::default(),
+        },
         screen: fullscreen(
             "HDR display transform",
             if emission.lift {
@@ -2532,11 +2564,18 @@ impl Renderer {
                 // qualification. Keep its general shader; specialize browser WebGPU.
                 clearcoat: cfg!(not(target_arch = "wasm32")),
                 anisotropy_sheen: !self.state.specialize_anisotropy_sheen,
+                // Browser WebGPU, software adapters included: SwiftShader runs
+                // an absent layer's branch on every fragment, and removing it
+                // keeps the bytes (`physical-group-specialization`).
+                transmission: cfg!(not(target_arch = "wasm32")),
+                iridescence: cfg!(not(target_arch = "wasm32")),
                 ..ShaderFeatures::default()
             },
             |mut features, primitive| {
                 let material = &primitive.material;
                 features.clearcoat |= material.coat[0] != 0.0;
+                features.transmission |= material.transmission[0] != 0.0;
+                features.iridescence |= material.iridescence[0] != 0.0;
                 features.anisotropy_sheen |= material.anisotropy[0] != 0.0
                     // Active iridescence also retains the general expression tree:
                     // removing its neighboring layers changes exact film output.
@@ -2674,7 +2713,9 @@ impl Renderer {
             | (u64::from(emission.target) << 51)
             | (u64::from(emission.glow) << 52)
             | (u64::from(emission.lift) << 53)
-            | (u64::from(features.ground_occlusion) << 54);
+            | (u64::from(features.ground_occlusion) << 54)
+            | (u64::from(features.transmission) << 55)
+            | (u64::from(features.iridescence) << 56);
         if let Some(index) = self
             .state
             .pipelines
@@ -3416,11 +3457,11 @@ impl Renderer {
             );
             if stage == 0 {
                 for (instance, mesh) in &opaque {
-                    pass.set_pipeline(if mesh.constant_attributes {
-                        &pair.constant_mesh
-                    } else {
-                        &pair.mesh
-                    });
+                    pass.set_pipeline(pair.surfaces.get(
+                        &state.device,
+                        false,
+                        mesh.constant_attributes,
+                    ));
                     draw_surface(&mut pass, instance, mesh);
                 }
                 if has_transmission && options.lines {
@@ -3429,12 +3470,11 @@ impl Renderer {
                 }
             } else {
                 for (_, instance, mesh) in &transparent {
-                    pass.set_pipeline(match (mesh.constant_attributes, mesh.alpha_blend) {
-                        (true, true) => &pair.constant_blend_mesh,
-                        (true, false) => &pair.constant_mesh,
-                        (false, true) => &pair.blend_mesh,
-                        (false, false) => &pair.mesh,
-                    });
+                    pass.set_pipeline(pair.surfaces.get(
+                        &state.device,
+                        mesh.alpha_blend,
+                        mesh.constant_attributes,
+                    ));
                     draw_surface(&mut pass, instance, mesh);
                 }
             }

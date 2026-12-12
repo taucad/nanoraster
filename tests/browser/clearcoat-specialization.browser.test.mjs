@@ -28,7 +28,13 @@ test('Replicad metallic planetary assembly matches the general shader at thumbna
           ...descriptor,
           fragment: {
             ...descriptor.fragment,
-            constants: { ...descriptor.fragment.constants, CLEARCOAT: 1, ANISOTROPY_SHEEN: 1 },
+            constants: {
+              ...descriptor.fragment.constants,
+              CLEARCOAT: 1,
+              ANISOTROPY_SHEEN: 1,
+              TRANSMISSION: 1,
+              IRIDESCENCE: 1,
+            },
           },
         });
       };
@@ -89,7 +95,13 @@ test('absent clearcoat preserves full-shader pixels and bounded cache reuse acro
                 ...descriptor,
                 fragment: {
                   ...descriptor.fragment,
-                  constants: { ...descriptor.fragment.constants, CLEARCOAT: 1, ANISOTROPY_SHEEN: 1 },
+                  constants: {
+                    ...descriptor.fragment.constants,
+                    CLEARCOAT: 1,
+                    ANISOTROPY_SHEEN: 1,
+                    TRANSMISSION: 1,
+                    IRIDESCENCE: 1,
+                  },
                 },
               }
             : descriptor,
@@ -101,7 +113,10 @@ test('absent clearcoat preserves full-shader pixels and bounded cache reuse acro
         for (const material of materials) {
           images.push(await renderer.render_image(physicalMaterialGlb(material), options));
         }
-        expect(compiled).toEqual(fallback ? [0, 0, 0, 0, 1, 1, 1, 1] : [0, 0, 0, 0, 1, 1, 1, 1, 0, 0, 0, 0]);
+        // One surface pipeline per variant a scene draws, compiled on first use: the
+        // plain set, clearcoat, iridescence and transmission each specialize their
+        // own; the blended material adds the plain set's blended variant.
+        expect(compiled).toEqual(fallback ? [0, 1, 0, 0, 0] : [0, 1, 0, 0, 0, 0]);
         expect(images[0]).toEqual(images[6]);
         expect(images[0]).not.toEqual(images[1]);
       } finally {

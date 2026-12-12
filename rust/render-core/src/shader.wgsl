@@ -222,7 +222,7 @@ fn fs_mesh(in: MeshOut, @builtin(front_facing) front_facing: bool) -> MeshTarget
         let reflection_n = normalize(mix(select(n, normalize(bent), dot(bent, bent) > 0.000001), n, bending));
         var dielectric = dielectric_f0;
         var metallic = base.rgb;
-        if (iridescence > 0.0 && film_thickness > 0.0) {
+        if (IRIDESCENCE && iridescence > 0.0 && film_thickness > 0.0) {
             dielectric = mix(dielectric, film_fresnel(prim.iridescence.y, nv, film_thickness, dielectric), iridescence);
             metallic = mix(metallic, film_fresnel(prim.iridescence.y, nv, film_thickness, metallic), iridescence);
         }
@@ -235,8 +235,11 @@ fn fs_mesh(in: MeshOut, @builtin(front_facing) front_facing: bool) -> MeshTarget
             + irradiance * mix(multi_d, multi_m, metal)) * sheen_energy;
         diffuse_light += diffuse * irradiance * (1.0 - single_d - multi_d) * sheen_energy;
         sheen_light += irradiance * sheen * sheen_albedo(nv, sheen_rough);
-        coat_light += environment_radiance(v, coat_n, coat_rough) * frame.environment
-            * environment_brdf(vec3<f32>(0.04), vec3<f32>(1.0), dfg(coat_rough, dot(coat_n, v)));
+        // Without clearcoat `coat` is 0, so its light adds nothing: skip it.
+        if (CLEARCOAT) {
+            coat_light += environment_radiance(v, coat_n, coat_rough) * frame.environment
+                * environment_brdf(vec3<f32>(0.04), vec3<f32>(1.0), dfg(coat_rough, dot(coat_n, v)));
+        }
     }
     diffuse_light *= ao;
     let specular_occlusion = saturate(pow(nv + ao, exp2(-16.0 * rough - 1.0)) - 1.0 + ao);
@@ -265,7 +268,7 @@ fn fs_mesh(in: MeshOut, @builtin(front_facing) front_facing: bool) -> MeshTarget
         let nl = max(dot(n, l), 0.0);
         let h = normalize(v + l);
         var f = material_fresnel(f0, f90, max(dot(v, h), 0.0), 0.0, 0.0);
-        if (iridescence > 0.0 && film_thickness > 0.0) {
+        if (IRIDESCENCE && iridescence > 0.0 && film_thickness > 0.0) {
             f = mix(f, film_fresnel(prim.iridescence.y, nv, film_thickness, f0), iridescence);
         }
         let energy = min(sheen_energy, 1.0 - sheen_weight * sheen_albedo(nl, sheen_rough));
@@ -273,12 +276,14 @@ fn fs_mesh(in: MeshOut, @builtin(front_facing) front_facing: bool) -> MeshTarget
         specular_light += (f * anisotropic_ggx(n, t, b, v, l, alpha, aniso)
             + direct_multi_scatter(f0, f90, fab_v, dfg(rough, nl))) * lit * nl * energy;
         sheen_light += sheen * sheen_brdf(n, v, l, sheen_rough) * radiance * nl;
-        let cnl = max(dot(coat_n, l), 0.0);
-        let cnv = max(dot(coat_n, v), 0.0001);
-        coat_light += radiance * cnl * distribution_ggx(max(dot(coat_n, h), 0.0), coat_rough * coat_rough)
-            * visibility_ggx(cnl, cnv, coat_rough * coat_rough) * fresnel_schlick(vec3<f32>(0.04), dot(v, h));
+        if (CLEARCOAT) {
+            let cnl = max(dot(coat_n, l), 0.0);
+            let cnv = max(dot(coat_n, v), 0.0001);
+            coat_light += radiance * cnl * distribution_ggx(max(dot(coat_n, h), 0.0), coat_rough * coat_rough)
+                * visibility_ggx(cnl, cnv, coat_rough * coat_rough) * fresnel_schlick(vec3<f32>(0.04), dot(v, h));
+        }
     }
-    if (transmission > 0.0) {
+    if (TRANSMISSION && transmission > 0.0) {
         // Three.js's volume projection uses the position-to-camera ray for both projections.
         let transmission_v = normalize(-in.view_position);
         var transmitted = transmission_sample(in, n, transmission_v, ior, thickness, rough);
