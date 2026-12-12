@@ -1,3 +1,13 @@
+## 0.11.2 (2026-12-12)
+
+### 🩹 Fixes
+
+- Browser renders no longer pay for material layers the scene does not use: absent transmission and iridescence are compiled out of the surface shader, clearcoat lighting is skipped without clearcoat, and each surface pipeline variant compiles on its first draw instead of all four up front. On a software WebGPU adapter (SwiftShader), where every branch of the surface shader runs on every fragment, a six-view 1600-pixel capture with ambient occlusion and a ground renders about 25% faster warm and 33% faster cold. Output bytes are unchanged. ([#154](https://github.com/taucad/nanoraster/pull/154))
+
+### ❤️ Thank You
+
+- Richard Fontein @rifont
+
 ## 0.11.1 (2026-12-11)
 
 ### 🩹 Fixes
