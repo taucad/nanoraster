@@ -6,9 +6,14 @@
 override TEXTURE_MASK: u32 = 131071u;
 // Preserve the full material path whenever any primitive uses clearcoat.
 override CLEARCOAT: bool = true;
-// Keep iridescence on its general path: removing it changes 8-bit output.
-// This group only removes absent anisotropy and sheen, never active layers.
+// Active iridescence keeps this group general: removing it changes 8-bit
+// film output. It only removes absent anisotropy and sheen, never active layers.
 override ANISOTROPY_SHEEN: bool = true;
+// Remove absent transmission and iridescence. A software rasterizer runs
+// both sides of a branch whatever its uniform condition, so a layer no
+// primitive uses costs every fragment until it is compiled out.
+override TRANSMISSION: bool = true;
+override IRIDESCENCE: bool = true;
 
 struct TextureSlot {
     image: vec4<u32>, // pixel offset, width, height, mip count

@@ -326,7 +326,13 @@ const sizes = {
 // 2,586,739 / 1,154,615 / 938,236 (+3,191 / +691 / +428). The bytes are the
 // depth-tested floor and pool entry points and their pipelines. Admit exactly
 // the measured deltas; headroom and compressor allowances are unchanged.
-const ceilings = { raw: 2_588_144, gzip9: 1_149_083, brotli11: 935_272 };
+// Unused material layers compiled out (Rust 1.99.1, Node 22.23.5, 2026-12-12):
+// same-host main 4fb748d 2,586,835 / 1,154,614 / 938,462 -> 2,587,791 /
+// 1,154,009 / 938,830 (+956 / -605 / +368). The bytes are the transmission and
+// iridescence override constants and the lazily compiled surface pipelines.
+// Admit exactly the measured growth (raw and brotli-11); gzip-9 shrank and
+// keeps its ceiling. Headroom and compressor allowances are unchanged.
+const ceilings = { raw: 2_589_100, gzip9: 1_149_083, brotli11: 935_640 };
 
 // `raw` is the artifact and is measured exactly on each build; the ceiling
 // covers the measured host variation without a percentage allowance.

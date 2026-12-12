@@ -3,6 +3,8 @@ import init, { Renderer } from 'nanoraster-wasm-candidate';
 import { physicalMaterialGlb } from '../pbr-fixture.mjs';
 
 let fallback;
+// The general physical shader: every specialized layer group kept.
+const generalPhysical = { ANISOTROPY_SHEEN: 1, TRANSMISSION: 1, IRIDESCENCE: 1 };
 beforeAll(async () => {
   await init();
   const adapter = await globalThis.navigator.gpu.requestAdapter();
@@ -34,7 +36,8 @@ test('absent physical features preserve exact output and active features across 
       const compiled = [];
       globalThis.GPUDevice.prototype.createRenderPipeline = function (descriptor) {
         if (descriptor.fragment?.entryPoint !== 'fs_mesh') return original.call(this, descriptor);
-        compiled.push(descriptor.fragment.constants?.ANISOTROPY_SHEEN);
+        const { ANISOTROPY_SHEEN, TRANSMISSION, IRIDESCENCE } = descriptor.fragment.constants;
+        compiled.push([ANISOTROPY_SHEEN, TRANSMISSION, IRIDESCENCE]);
         return original.call(
           this,
           general
@@ -42,7 +45,7 @@ test('absent physical features preserve exact output and active features across 
                 ...descriptor,
                 fragment: {
                   ...descriptor.fragment,
-                  constants: { ...descriptor.fragment.constants, ANISOTROPY_SHEEN: 1 },
+                  constants: { ...descriptor.fragment.constants, ...generalPhysical },
                 },
               }
             : descriptor,
@@ -58,7 +61,24 @@ test('absent physical features preserve exact output and active features across 
               JSON.stringify({ width: 257, height: 192, format: 'raw', ao: {} }),
             ),
           );
-        expect(compiled).toEqual(fallback ? Array(8).fill(1) : [0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1]);
+        // [ANISOTROPY_SHEEN, TRANSMISSION, IRIDESCENCE] of each surface pipeline, one
+        // per drawn variant. A software adapter keeps anisotropy and sheen general.
+        expect(compiled).toEqual(
+          fallback
+            ? [
+                [1, 0, 0],
+                [1, 0, 1],
+                [1, 0, 0],
+                [1, 1, 0],
+              ]
+            : [
+                [0, 0, 0],
+                [1, 0, 0],
+                [1, 0, 1],
+                [1, 0, 0],
+                [0, 1, 0],
+              ],
+        );
         expect(images[0]).toEqual(images[6]);
         for (const index of [1, 2, 3, 4, 5]) expect(images[index]).not.toEqual(images[0]);
       } finally {
@@ -93,7 +113,7 @@ test('Replicad metallic planetary assembly matches the general physical shader a
           ...descriptor,
           fragment: {
             ...descriptor.fragment,
-            constants: { ...descriptor.fragment.constants, ANISOTROPY_SHEEN: 1 },
+            constants: { ...descriptor.fragment.constants, ...generalPhysical },
           },
         });
       };
@@ -159,7 +179,8 @@ test('physical maps retain active features and zero-factor maps still match the 
       const compiled = [];
       globalThis.GPUDevice.prototype.createRenderPipeline = function (descriptor) {
         if (descriptor.fragment?.entryPoint !== 'fs_mesh') return original.call(this, descriptor);
-        compiled.push(descriptor.fragment.constants.ANISOTROPY_SHEEN);
+        const { ANISOTROPY_SHEEN, IRIDESCENCE } = descriptor.fragment.constants;
+        compiled.push([ANISOTROPY_SHEEN, IRIDESCENCE]);
         return original.call(
           this,
           general
@@ -167,7 +188,7 @@ test('physical maps retain active features and zero-factor maps still match the 
                 ...descriptor,
                 fragment: {
                   ...descriptor.fragment,
-                  constants: { ...descriptor.fragment.constants, ANISOTROPY_SHEEN: 1 },
+                  constants: { ...descriptor.fragment.constants, ...generalPhysical },
                 },
               }
             : descriptor,
@@ -183,7 +204,18 @@ test('physical maps retain active features and zero-factor maps still match the 
               JSON.stringify({ width: 257, height: 192, format: 'raw' }),
             ),
           );
-        expect(compiled).toEqual(fallback ? Array(4).fill(1) : [0, 0, 0, 0, 1, 1, 1, 1]);
+        // Zero factors specialize the layers away even with their maps bound.
+        expect(compiled).toEqual(
+          fallback
+            ? [
+                [1, 0],
+                [1, 1],
+              ]
+            : [
+                [0, 0],
+                [1, 1],
+              ],
+        );
         expect(images[0]).toEqual(images[3]);
         expect(images[2]).not.toEqual(images[0]);
       } finally {
