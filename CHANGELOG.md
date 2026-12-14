@@ -1,3 +1,13 @@
+## 0.11.3 (2026-12-14)
+
+### 🩹 Fixes
+
+- A fixed camera inside the subject now keeps the triangles that cross the camera plane when it passes `clipping`. The near plane derived from vertex depths cannot see a triangle that spans the camera plane, so it cut the nearest part of the model away, and a smaller explicit `near` was raised to it. Once referenced geometry reaches the camera plane, an explicit `near` is now used as given; `far` is still tightened. While every referenced vertex stays in front of the camera, clip planes and output bytes are unchanged. ([#156](https://github.com/taucad/nanoraster/pull/156))
+
+### ❤️ Thank You
+
+- Richard Fontein @rifont
+
 ## 0.11.2 (2026-12-12)
 
 ### 🩹 Fixes
