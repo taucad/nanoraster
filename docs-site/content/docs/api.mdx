@@ -315,10 +315,9 @@ The default fit camera looks from azimuth 45°, elevation 30°, with `up` = `wor
 
 A fixed camera requires a position and target that do not coincide. A view
 collinear with `up` names no roll. Screen-up then becomes `world.forward`, or
-`world.up` along forward. Omitted clipping derives safe planes from referenced
-geometry. An explicit range tightens to the referenced subject, keeping visible geometry.
-Once geometry reaches the camera plane, as with a camera inside the subject, an
-explicit `near` is used as given.
+`world.up` along forward. Omitted clipping derives planes from referenced
+geometry; explicit clipping tightens to it, except `near` once geometry reaches
+the camera.
 
 ### `RenderOrbit`
 
