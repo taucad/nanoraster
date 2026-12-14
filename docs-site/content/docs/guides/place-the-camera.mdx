@@ -91,6 +91,11 @@ and `far` greater. The renderer tightens unused range for depth precision
 without changing visible geometry. The renderer trims fat lines that cross
 the near plane before expansion.
 
+The derived near plane follows the nearest vertex in front of the camera. A
+camera inside the subject sees triangles that cross the camera plane nearer
+than any vertex, so pass `clipping` there: once geometry reaches the camera
+plane, an explicit `near` is used as given.
+
 ## Try two preset cameras
 
 This request is also a serializable RPC payload. Pick a preset in the control
