@@ -72,6 +72,9 @@ impl CameraProjection {
 
 /// Explicit positive clipping distances for a fixed camera. The renderer
 /// tightens unused range outside the subject bounds to preserve depth precision.
+/// Once referenced geometry reaches the camera plane (a camera inside the
+/// subject), `near` is used as given: a triangle crossing that plane can lie
+/// nearer than every vertex, so no nearer bound can be derived from vertices.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ClipPlanes {
     pub near: f32,

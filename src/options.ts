@@ -651,7 +651,7 @@ export type RenderCamera =
       readonly up: RenderVector3;
       /** Perspective or orthographic projection. @default perspective with a 45° vertical field of view and zoom 1 */
       readonly projection?: RenderFixedProjection;
-      /** Explicit positive clip distances in caller-world units. Unused range outside referenced subject geometry is tightened to preserve depth precision. */
+      /** Explicit positive clip distances in caller-world units. Unused range outside referenced subject geometry is tightened to preserve depth precision. Once referenced geometry reaches the camera plane (a camera inside the subject), `near` is used as given, so pass it to keep triangles that cross that plane. */
       readonly clipping?: {
         readonly near: number;
         readonly far: number;

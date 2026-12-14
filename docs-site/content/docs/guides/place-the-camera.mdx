@@ -85,11 +85,11 @@ pixel, then switch.
 
 ## Clipping
 
-Omit `clipping` and nanoraster derives safe positive planes from subject
-bounds. Supply `clipping` to match another renderer: `near` must be positive
-and `far` greater. The renderer tightens unused range for depth precision
-without changing visible geometry. The renderer trims fat lines that cross
-the near plane before expansion.
+Omit `clipping` to derive planes from the subject's vertices. Supply
+`clipping` to match another renderer: `near` must be positive and `far`
+greater. Unused range is tightened for depth precision; once geometry reaches
+the camera plane, `near` is kept. Fat lines crossing the near plane are trimmed
+before expansion.
 
 ## Try two preset cameras
 

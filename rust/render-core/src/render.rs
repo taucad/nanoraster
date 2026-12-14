@@ -765,11 +765,19 @@ pub(crate) fn camera_state_with_bounds(
             let eye = Vec3::from(*position);
             let target = Vec3::from(*target);
             let view = glam::camera::rh::view::look_at_mat4(eye, target, Vec3::from(*up));
-            let derived_clipping =
-                position_clip_planes(scene, options, view, (eye - target).length());
+            let extents = camera_extents::<false>(scene, options, view);
+            let derived_clipping = extents.clip_planes((eye - target).length());
             let (near, far) = clipping.map_or(derived_clipping, |planes| {
+                // The derived near plane only tightens range in front of every
+                // vertex. Once geometry reaches the camera plane, a triangle can
+                // cross it nearer than any vertex, so the caller's near stands.
+                let derived_near = if extents.reaches_camera_plane {
+                    planes.near
+                } else {
+                    derived_clipping.0
+                };
                 let visible = (
-                    planes.near.max(derived_clipping.0),
+                    planes.near.max(derived_near),
                     planes.far.min(derived_clipping.1),
                 );
                 if visible.0 < visible.1 {
@@ -905,6 +913,8 @@ struct CameraExtents {
     farthest: f32,
     max_x: f32,
     max_y: f32,
+    /// Some position lies on or behind the camera plane.
+    reaches_camera_plane: bool,
 }
 
 fn camera_extents<const INCLUDE_XY: bool>(
@@ -917,6 +927,7 @@ fn camera_extents<const INCLUDE_XY: bool>(
         farthest: 0.0,
         max_x: 0.0,
         max_y: 0.0,
+        reaches_camera_plane: false,
     };
     for_each_camera_position(scene, options, |position| {
         let camera = if INCLUDE_XY {
@@ -949,6 +960,8 @@ fn camera_extents<const INCLUDE_XY: bool>(
         if depth > 0.0 {
             extents.nearest = extents.nearest.min(depth);
             extents.farthest = extents.farthest.max(depth);
+        } else {
+            extents.reaches_camera_plane = true;
         }
         if INCLUDE_XY {
             extents.max_x = extents.max_x.max(camera.x.abs());
@@ -984,6 +997,7 @@ impl CameraExtents {
     }
 }
 
+#[cfg(test)]
 fn position_clip_planes(
     scene: &mut glb::UniquePositions<'_>,
     options: &RenderOptions,
@@ -7893,6 +7907,220 @@ mod tests {
             },
         );
         assert_ne!(derived.projection, outside.projection);
+    }
+
+    /// A floor and a side wall 40 units long: from a camera standing in the
+    /// channel, half of each quad's vertices lie behind the camera plane and
+    /// the nearest vertex in front is about 20 units away, so every visible
+    /// triangle crosses the camera plane.
+    fn channel_scene() -> glb::Scene {
+        let mut scene = cube_scene();
+        let primitive = &mut scene.meshes[0].primitives[0];
+        primitive.positions = vec![
+            -1.0, 0.0, 20.0, 1.0, 0.0, 20.0, 1.0, 0.0, -20.0, -1.0, 0.0, -20.0, // floor
+            -1.0, 0.0, 20.0, -1.0, 0.0, -20.0, -1.0, 2.0, -20.0, -1.0, 2.0, 20.0, // wall
+        ];
+        primitive.normals = [[0.0, 1.0, 0.0]; 4]
+            .into_iter()
+            .chain([[1.0, 0.0, 0.0]; 4])
+            .flatten()
+            .collect();
+        primitive.indices = vec![0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7];
+        scene.bounds = Some(([-1.0, 0.0, -20.0], [1.0, 2.0, 20.0]));
+        scene
+    }
+
+    fn channel_camera(clipping: Option<crate::ClipPlanes>) -> RenderCamera {
+        RenderCamera::Fixed {
+            position: [0.2, 0.6, 0.0],
+            target: [0.2, 0.3, -3.0],
+            up: [0.0, 1.0, 0.0],
+            projection: CameraProjection::Perspective {
+                vertical_field_of_view_deg: 60.0,
+                zoom: 1.0,
+            },
+            clipping,
+        }
+    }
+
+    /// Tau's viewer near plane for this pose: the camera is inside the bounds,
+    /// so its near is 1% of the target distance.
+    const CHANNEL_VIEWER_CLIPPING: crate::ClipPlanes = crate::ClipPlanes {
+        near: 0.03,
+        far: 41.0,
+    };
+
+    #[test]
+    fn explicit_near_stands_when_geometry_reaches_the_camera_plane() {
+        let scene = channel_scene();
+        let state = camera_state(
+            &scene,
+            &RenderOptions {
+                camera: channel_camera(Some(CHANNEL_VIEWER_CLIPPING)),
+                ..RenderOptions::default()
+            },
+        );
+        let eye = Vec3::new(0.2, 0.6, 0.0);
+        let view = glam::camera::rh::view::look_at_mat4(eye, Vec3::new(0.2, 0.3, -3.0), Vec3::Y);
+        let derived = position_clip_planes(
+            &mut glb::UniquePositions::new(&scene),
+            &RenderOptions::default(),
+            view,
+            3.0,
+        );
+        // The vertex-derived near plane passes most of the visible floor.
+        assert!(derived.0 > 9.0, "derived near {}", derived.0);
+        let aspect = RenderOptions::default().width as f32 / RenderOptions::default().height as f32;
+        let expected = glam::camera::rh::proj::directx::perspective(
+            60f32.to_radians(),
+            aspect,
+            CHANNEL_VIEWER_CLIPPING.near,
+            CHANNEL_VIEWER_CLIPPING.far.min(derived.1),
+        );
+        assert_eq!(
+            state.projection.to_cols_array().map(f32::to_bits),
+            expected.to_cols_array().map(f32::to_bits)
+        );
+    }
+
+    #[test]
+    fn camera_inside_the_bounds_keeps_triangles_that_cross_the_camera_plane() {
+        let mut renderer =
+            pollster::block_on(Renderer::new(wgpu::PowerPreference::HighPerformance))
+                .expect("renderer");
+        let options = |clipping, ao| RenderOptions {
+            width: 256,
+            height: 192,
+            lines: false,
+            background: Some([1.0; 4]),
+            camera: channel_camera(clipping),
+            ao,
+            ..RenderOptions::default()
+        };
+        let ao = Some(crate::AmbientOcclusion {
+            radius_pixels: Some(24.0),
+            intensity: 3.0,
+            ..crate::AmbientOcclusion::default()
+        });
+        let derived = render_test_scene(&mut renderer, channel_scene(), options(None, None));
+        let clipped = render_test_scene(
+            &mut renderer,
+            channel_scene(),
+            options(Some(CHANNEL_VIEWER_CLIPPING), None),
+        );
+        let occluded = render_test_scene(
+            &mut renderer,
+            channel_scene(),
+            options(Some(CHANNEL_VIEWER_CLIPPING), ao),
+        );
+        renderer.destroy();
+        let pixel = |rendered: &Rendered, x: u32, y: u32| {
+            let offset = ((y * 256 + x) * 4) as usize;
+            [
+                rendered.rgba[offset],
+                rendered.rgba[offset + 1],
+                rendered.rgba[offset + 2],
+            ]
+        };
+        let covered = |rendered: &Rendered, y: u32| {
+            (0..256)
+                .filter(|&x| pixel(rendered, x, y) != [255; 3])
+                .count()
+        };
+        // Bottom row: the floor 0.8 units in front of the camera. The derived
+        // near plane (about 10 units) cuts it away; the viewer's near keeps it.
+        assert_eq!(covered(&derived, 191), 0);
+        assert_eq!(covered(&clipped, 191), 256);
+        // Ambient occlusion still darkens the floor-wall crease near the camera.
+        let darkened = (96..192)
+            .flat_map(|y| (0..128).map(move |x| (x, y)))
+            .filter(|&(x, y)| {
+                let (lit, dark) = (pixel(&clipped, x, y), pixel(&occluded, x, y));
+                lit != [255; 3] && (0..3).all(|channel| dark[channel] + 4 <= lit[channel])
+            })
+            .count();
+        assert!(darkened > 500, "AO darkened only {darkened} pixels");
+    }
+
+    #[test]
+    fn explicit_clipping_is_unchanged_while_geometry_stays_in_front() {
+        // Every pose here keeps the subject in front of the camera plane, as a
+        // camera outside its bounds does: explicit planes keep the tightened
+        // `max(near, derived)` / `min(far, derived)` range, bit for bit.
+        for (scene, eye) in [
+            (cube_scene(), Vec3::new(4.0, 3.0, 5.0)),
+            (asymmetric_scene(), Vec3::new(8.0, 6.0, 10.0)),
+            (channel_scene(), Vec3::new(0.0, 1.0, 30.0)),
+        ] {
+            for planes in [(1e-6, 1e6), (0.1, 100.0), (3.0, 4.0)] {
+                for projection in [
+                    CameraProjection::Perspective {
+                        vertical_field_of_view_deg: 45.0,
+                        zoom: 1.0,
+                    },
+                    CameraProjection::Orthographic {
+                        vertical_span: Some(4.0),
+                        zoom: 1.0,
+                    },
+                ] {
+                    let options = RenderOptions {
+                        camera: RenderCamera::Fixed {
+                            position: eye.to_array(),
+                            target: [0.0; 3],
+                            up: [0.0, 1.0, 0.0],
+                            projection,
+                            clipping: Some(crate::ClipPlanes {
+                                near: planes.0,
+                                far: planes.1,
+                            }),
+                        },
+                        ..RenderOptions::default()
+                    };
+                    let view = glam::camera::rh::view::look_at_mat4(eye, Vec3::ZERO, Vec3::Y);
+                    let derived = position_clip_planes(
+                        &mut glb::UniquePositions::new(&scene),
+                        &options,
+                        view,
+                        eye.length(),
+                    );
+                    let tightened = (planes.0.max(derived.0), planes.1.min(derived.1));
+                    let (near, far) = if tightened.0 < tightened.1 {
+                        tightened
+                    } else {
+                        planes
+                    };
+                    let aspect = options.width as f32 / options.height as f32;
+                    let expected = match projection {
+                        CameraProjection::Perspective { .. } => {
+                            glam::camera::rh::proj::directx::perspective(
+                                45f32.to_radians(),
+                                aspect,
+                                near,
+                                far,
+                            )
+                        }
+                        CameraProjection::Orthographic { .. } => {
+                            glam::camera::rh::proj::directx::orthographic(
+                                -2.0 * aspect,
+                                2.0 * aspect,
+                                -2.0,
+                                2.0,
+                                near,
+                                far,
+                            )
+                        }
+                    };
+                    assert_eq!(
+                        camera_state(&scene, &options)
+                            .projection
+                            .to_cols_array()
+                            .map(f32::to_bits),
+                        expected.to_cols_array().map(f32::to_bits),
+                        "eye={eye:?}, planes={planes:?}, projection={projection:?}",
+                    );
+                }
+            }
+        }
     }
 
     #[test]
