@@ -238,7 +238,8 @@ fn tokens(source: &str) -> Vec<&str> {
                 }
                 index += 1;
             }
-        } else if byte.is_ascii_alphabetic() || byte == b'_' {
+        } else if byte.is_ascii_alphanumeric() || byte == b'_' {
+            // A word or a number, whole: `@id(12)` keeps its 12.
             let start = index;
             while index < bytes.len()
                 && (bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_')
@@ -272,15 +273,53 @@ fn reserved_attribute<'a>(tokens: &[&'a str]) -> Option<&'a str> {
 
 /// The first module-scope-looking declaration under the reserved prefix.
 fn reserved_declaration<'a>(tokens: &[&'a str]) -> Option<&'a str> {
-    tokens
-        .windows(2)
-        .find(|pair| {
-            matches!(
-                pair[0],
-                "fn" | "struct" | "const" | "override" | "alias" | "var"
-            ) && pair[1].starts_with("nr_")
-        })
-        .map(|pair| pair[1])
+    tokens.iter().enumerate().find_map(|(index, token)| {
+        if !matches!(
+            *token,
+            "fn" | "struct" | "const" | "override" | "alias" | "var"
+        ) {
+            return None;
+        }
+        let mut name = index + 1;
+        // `var<private> name`: the name follows the address space.
+        if *token == "var" && tokens.get(name) == Some(&"<") {
+            name += tokens[name..].iter().position(|t| *t == ">")? + 1;
+        }
+        tokens
+            .get(name)
+            .copied()
+            .filter(|name| name.starts_with("nr_"))
+    })
+}
+
+/// The `@id` of each `override` that declares one, by name: a pipeline
+/// constant reaches such an override only under its id.
+fn override_ids<'a>(tokens: &[&'a str]) -> Vec<(&'a str, u32)> {
+    let mut ids = Vec::new();
+    for (index, window) in tokens.windows(5).enumerate() {
+        if window[..3] != ["@", "id", "("] || window[4] != ")" {
+            continue;
+        }
+        let digits = window[3].trim_end_matches(['u', 'i']);
+        let id = match digits
+            .strip_prefix("0x")
+            .or_else(|| digits.strip_prefix("0X"))
+        {
+            Some(hex) => u32::from_str_radix(hex, 16).ok(),
+            None => digits.parse::<u32>().ok(),
+        };
+        // The declaration ends at its name, after any other attributes.
+        let rest = &tokens[index + 5..];
+        let name = rest
+            .iter()
+            .take_while(|token| **token != ";")
+            .position(|token| *token == "override")
+            .and_then(|at| rest.get(at + 1));
+        if let (Some(id), Some(name)) = (id, name) {
+            ids.push((*name, id));
+        }
+    }
+    ids
 }
 
 /// Split the façade's source into its JSON and the image texels that follow
@@ -432,7 +471,18 @@ impl ImplicitSurface {
         uniform[45] = hit_distance;
         uniform[46] = 2.0 * hit_distance;
 
-        let parameters: Vec<(String, f64)> = request.parameters.into_iter().collect();
+        // A name keys its override, or the override's `@id` when it has one.
+        let ids = override_ids(&tokens);
+        let parameters: Vec<(String, f64)> = request
+            .parameters
+            .into_iter()
+            .map(
+                |(name, value)| match ids.iter().find(|(declared, _)| *declared == name) {
+                    Some((_, id)) => (id.to_string(), value),
+                    None => (name, value),
+                },
+            )
+            .collect();
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         request.wgsl.hash(&mut hasher);
         source_material.hash(&mut hasher);
@@ -466,7 +516,7 @@ impl ImplicitSurface {
             })
             .collect();
         #[rustfmt::skip]
-        let indices = vec![
+        let mut indices = vec![
             0, 2, 1, 1, 2, 3, // -z
             4, 5, 6, 5, 7, 6, // +z
             0, 1, 4, 1, 5, 4, // -y
@@ -474,10 +524,20 @@ impl ImplicitSurface {
             0, 4, 2, 2, 4, 6, // -x
             1, 3, 5, 3, 7, 5, // +x
         ];
+        // A reflection turns the box inside out on screen: reverse each
+        // triangle so the culled faces stay the ones toward the camera.
+        if model.determinant() < 0.0 {
+            for triangle in indices.as_chunks_mut::<3>().0 {
+                triangle.swap(1, 2);
+            }
+        }
         let mut world_min = Vec3::splat(f32::INFINITY);
         let mut world_max = Vec3::splat(f32::NEG_INFINITY);
         for index in 0..8 {
             let point = model.transform_point3(Vec3::from_array(corner(index)));
+            if !point.is_finite() {
+                return Err("implicit.transform must keep the bounds finite".into());
+            }
             world_min = world_min.min(point);
             world_max = world_max.max(point);
         }
@@ -946,6 +1006,10 @@ mod tests {
                 "fn nr_sdf() {} fn sdf(p: vec3f) -> f32 { return 0.0; }",
                 "nr_sdf",
             ),
+            (
+                "var<private> nr_x: f32; fn sdf(p: vec3f) -> f32 { return 0.0; }",
+                "nr_x",
+            ),
         ] {
             let error = parse(&format!(
                 r#"{{"wgsl":{},"bounds":{{"min":[-1,-1,-1],"max":[1,1,1]}}}}"#,
@@ -1110,6 +1174,48 @@ mod tests {
     }
 
     #[test]
+    fn a_transform_must_keep_the_bounds_finite() {
+        let error = parse(
+            r#"{"wgsl":"fn sdf(p: vec3f) -> f32 { return 0.0; }","bounds":{"min":[-2,-2,-2],"max":[2,2,2]},"transform":[2e38,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]}"#,
+        )
+        .expect_err("overflows");
+        assert!(error.contains("finite"), "{error}");
+    }
+
+    #[test]
+    fn a_reflection_reverses_the_box_winding() {
+        let indices = |transform: &str| {
+            parse(&format!(r#"{{{SPHERE},"transform":{transform}}}"#))
+                .expect("valid")
+                .meshes[0]
+                .primitives[0]
+                .indices
+                .clone()
+        };
+        let plain = indices("[1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]");
+        let mirrored = indices("[-1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]");
+        for (plain, mirrored) in plain.chunks(3).zip(mirrored.chunks(3)) {
+            assert_eq!([plain[0], plain[2], plain[1]], mirrored);
+        }
+    }
+
+    #[test]
+    fn a_parameter_reaches_an_override_by_its_id() {
+        let scene = parse(&format!(
+            r#"{{"wgsl":{},"bounds":{{"min":[-1,-1,-1],"max":[1,1,1]}},"parameters":{{"radius":0.5,"scale":2}}}}"#,
+            serde_json::to_string(
+                "@id(12) override radius: f32;\n@id(0x3u) override scale: f32;\nfn sdf(p: vec3f) -> f32 { return length(p) * scale - radius; }"
+            )
+            .unwrap()
+        ))
+        .expect("valid");
+        assert_eq!(
+            scene.implicit.expect("implicit").parameters,
+            [("12".to_string(), 0.5), ("3".to_string(), 2.0)]
+        );
+    }
+
+    #[test]
     fn parameters_key_the_pipelines() {
         let key = |value: &str| {
             parse(&format!(
@@ -1195,6 +1301,133 @@ fn material(p: vec3f) -> Paint {
         .expect("constant");
         let [r, g, _, _] = pixel(&constant, 22, 32);
         assert!(g > r, "the option shades a source without a material");
+    }
+
+    /// A perspective view down -Z from `[0, 0, z]`, with `clipping` if given.
+    fn looking_down_z(z: f32, clipping: &str) -> String {
+        format!(
+            r#"{{"format":"raw","width":64,"height":64,"camera":{{"framing":"fixed","position":[0,0,{z}],"target":[0,0,-10],"up":[0,1,0],"projection":{{"kind":"perspective","verticalFieldOfView":40}}{clipping}}}}}"#
+        )
+    }
+
+    #[test]
+    fn a_reflected_or_id_keyed_surface_still_draws() {
+        let mut renderer =
+            pollster::block_on(crate::Renderer::new(wgpu::PowerPreference::HighPerformance))
+                .expect("adapter");
+        let mirrored = render(
+            &mut renderer,
+            &surface(
+                PAINTED,
+                r#","transform":[-1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]"#,
+            ),
+            FRAME,
+        )
+        .expect("mirrored");
+        let [r, _, b, a] = pixel(&mirrored, 42, 32);
+        assert!(a == 255 && r > b, "the mirror puts red on the right");
+        let keyed = render(
+            &mut renderer,
+            &surface(
+                "@id(7) override radius: f32 = 0.1;\nfn sdf(p: vec3f) -> f32 { return length(p) - radius; }",
+                r#","parameters":{"radius":0.6}"#,
+            ),
+            FRAME,
+        )
+        .expect("an @id override takes its parameter by name");
+        assert_eq!(pixel(&keyed, 48, 32)[3], 255);
+    }
+
+    #[test]
+    fn the_camera_planes_clip_the_hit_not_the_box() {
+        let mut renderer =
+            pollster::block_on(crate::Renderer::new(wgpu::PowerPreference::HighPerformance))
+                .expect("adapter");
+        let sphere = |radius: f32, side: f32| {
+            source(&format!(
+                r#"{{"wgsl":"fn sdf(p: vec3f) -> f32 {{ return length(p) - {radius}; }}","bounds":{{"min":[-{side},-{side},-{side}],"max":[{side},{side},{side}]}}}}"#
+            ))
+        };
+        // The box's exit lies past the far plane, the sphere in front of it.
+        let far = render(
+            &mut renderer,
+            &sphere(0.5, 1.0),
+            &looking_down_z(3.0, r#","clipping":{"near":0.5,"far":3.75}"#).replace(",-10]", ",0]"),
+        )
+        .expect("far");
+        assert_eq!(pixel(&far, 32, 32)[3], 255, "the sphere is inside far");
+        // The sphere's front lies before the near plane: clipped, not drawn
+        // at the near plane.
+        let near = render(
+            &mut renderer,
+            &sphere(1.0, 2.0),
+            &looking_down_z(5.0, r#","clipping":{"near":4.5,"far":10}"#).replace(",-10]", ",0]"),
+        )
+        .expect("near");
+        assert_eq!(pixel(&near, 32, 32)[3], 0, "the sphere is before near");
+    }
+
+    #[test]
+    fn a_camera_inside_the_solid_sees_where_it_leaves() {
+        let mut renderer =
+            pollster::block_on(crate::Renderer::new(wgpu::PowerPreference::HighPerformance))
+                .expect("adapter");
+        let wgsl = "fn sdf(p: vec3f) -> f32 { return length(p) - 0.5; }
+struct Paint { color: vec3f, roughness: f32, metallic: f32 }
+fn material(p: vec3f) -> Paint {
+  return Paint(select(vec3f(0.05, 0.05, 0.9), vec3f(0.9, 0.05, 0.05), p.z < -0.4), 0.6, 0.0);
+}";
+        let inside = render(
+            &mut renderer,
+            &surface(wgsl, ""),
+            &looking_down_z(0.2, r#","clipping":{"near":0.01,"far":10}"#),
+        )
+        .expect("inside");
+        let [r, _, b, a] = pixel(&inside, 32, 32);
+        assert!(a == 255 && r > b, "the far wall, not the eye: {r} {b} {a}");
+    }
+
+    #[test]
+    fn ground_occlusion_darkens_the_surface_near_its_floor() {
+        let mut renderer =
+            pollster::block_on(crate::Renderer::new(wgpu::PowerPreference::HighPerformance))
+                .expect("adapter");
+        let sphere = surface("fn sdf(p: vec3f) -> f32 { return length(p) - 0.9; }", "");
+        let mut lit = |ground: &str| {
+            render(
+                &mut renderer,
+                &sphere,
+                &FRAME.replace(
+                    r#""format":"raw","#,
+                    &format!(r#""format":"raw","ground":{ground},"#),
+                ),
+            )
+            .expect("ground")
+        };
+        let plain = lit(r#"{"occlusion":false}"#);
+        let occluded = lit("true");
+        let (mut darker, mut brighter) = (0, 0);
+        for (plain, occluded) in plain.chunks(4).zip(occluded.chunks(4)) {
+            if plain[3] == 255 {
+                darker += usize::from(occluded[1] + 1 < plain[1]);
+                brighter += usize::from(occluded[1] > plain[1]);
+            }
+        }
+        // Brighter only where the outline's antialiasing shifts.
+        assert!(
+            darker > 50 && brighter * 20 < darker,
+            "{darker} surface pixels darken near the floor, {brighter} brighten"
+        );
+    }
+
+    #[test]
+    fn render_rgba_prepares_the_surface() {
+        let (options, _) = crate::RenderRequest::from_json(FRAME)
+            .and_then(|request| request.resolve())
+            .expect("options");
+        let rendered = pollster::block_on(crate::render_rgba(&surface(PAINTED, ""), &options))
+            .expect("pixels");
+        assert_eq!(pixel(&rendered.rgba, 32, 32)[3], 255);
     }
 
     #[test]

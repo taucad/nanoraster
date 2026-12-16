@@ -34,9 +34,10 @@ shades a source without one. The source declares no entry point, binding or
 `nr_` name, and is compiled unmodified ahead of nanoraster's own text, so a
 compiler's line and column are the source's own.
 
-Lower `stepScale` for a function that overestimates distance. Every pixel
-costs up to `maxSteps` evaluations twice (colour and ambient occlusion), so a
-heavy function on a software adapter can take seconds per view.
+Lower `stepScale` for a function that overestimates distance. A pixel marches
+for colour, ambient occlusion and any section cap, each march up to `maxSteps`
+evaluations plus four for a hit's normal, so a heavy function on a software
+adapter can take seconds per view.
 
 ## Read images
 

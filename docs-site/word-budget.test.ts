@@ -58,11 +58,13 @@ const countWords = (source: string): number => source.split(/\s+/u).filter(Boole
 // types with their rules, the `shader` failure row, two constants and the
 // render signatures' new parameter to `api.mdx` (measured 4,081), and one task
 // guide for the WGSL contract, images, caps and bad sources (479): 14,804.
+// Its review names both image filters and the default (4,082) and states what
+// one march costs beside the normal and cap work (490): 14,817.
 const pageCeilings: Readonly<Record<string, number>> = {
-  'api.mdx': 4_081,
+  'api.mdx': 4_082,
   'guides/choose-visible-geometry.mdx': 373,
   'guides/render-section-views.mdx': 360,
-  'guides/render-implicit-surfaces.mdx': 480,
+  'guides/render-implicit-surfaces.mdx': 490,
   'guides/format-and-annotate.mdx': 830,
   'guides/frame-the-model.mdx': 620,
   'guides/handle-render-failures.mdx': 560,
@@ -78,7 +80,7 @@ const pageCeilings: Readonly<Record<string, number>> = {
   'install.mdx': 740,
   'tutorial.mdx': 696,
 };
-const siteCeiling = 14_805;
+const siteCeiling = 14_817;
 
 const pages = globSync('**/*.mdx', { cwd: docsDir })
   .toSorted()

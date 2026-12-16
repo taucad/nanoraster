@@ -3926,7 +3926,12 @@ impl Renderer {
                 }
                 // An implicit surface's cap is drawn from the field, where
                 // a mesh's comes from its cut outline.
-                if let Some(cap) = implicit_pipelines.and_then(|implicit| implicit.cap.as_ref()) {
+                // The cached cap pipeline outlives a clipped view; draw it only
+                // in one.
+                if let Some(cap) = implicit_pipelines
+                    .filter(|_| clips_surfaces)
+                    .and_then(|implicit| implicit.cap.as_ref())
+                {
                     pass.set_pipeline(cap);
                     for (instance, mesh) in opaque.iter().filter(|(_, mesh)| mesh.implicit) {
                         draw_surface(&mut pass, instance, mesh);

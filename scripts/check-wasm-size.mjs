@@ -340,7 +340,13 @@ const sizes = {
 // static implicit shader text (which now shares `lighting.wgsl`). Admit
 // exactly the measured deltas; headroom and compressor allowances are
 // unchanged.
-const ceilings = { raw: 2_655_966, gzip9: 1_174_582, brotli11: 953_196 };
+// Implicit-surface review fixes (same host): 2,654,680 / 1,179,526 / 956,252
+// -> 2,659,639 / 1,181,334 / 958,248 (+4,959 / +1,808 / +1,996): the
+// pipeline preparation in `render_rgba`, the `@id` override lookup, the
+// address-space-aware reserved-name scan, the bounds finiteness check, and
+// the shader's clip, inside-the-solid and ground-occlusion text. Admit
+// exactly the measured deltas.
+const ceilings = { raw: 2_660_925, gzip9: 1_176_390, brotli11: 955_192 };
 
 // `raw` is the artifact and is measured exactly on each build; the ceiling
 // covers the measured host variation without a percentage allowance.

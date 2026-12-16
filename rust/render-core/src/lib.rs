@@ -1383,6 +1383,9 @@ pub async fn render_rgba(glb: &[u8], options: &RenderOptions) -> Result<Rendered
     let mut scene = render::Scene::new(parsed);
     let result = async {
         let presentation = renderer.prepare_presentation(&scene.parsed, &entry.options)?;
+        if let Some(surface) = scene.parsed.implicit.clone() {
+            renderer.prepare_implicit(&surface).await?;
+        }
         let buffers = renderer.ensure_uploaded(&mut scene)?;
         renderer
             .render_entry_to_rgba(buffers, &presentation, &entry)

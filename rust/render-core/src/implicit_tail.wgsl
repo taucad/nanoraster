@@ -16,6 +16,10 @@ struct nr_BoxOut {
 fn nr_vs_implicit(@location(0) position: vec3<f32>) -> nr_BoxOut {
     var out: nr_BoxOut;
     out.position = nr_frame.view_projection * (nr_object.model * vec4<f32>(position, 1.0));
+    // Past an explicit far plane the exit face would be clipped away with the
+    // surface in front of it: hold it on that plane. The fragment writes its
+    // own depth, and screen position and `local_position` stay the exit's.
+    out.position.z = min(out.position.z, out.position.w);
     out.local_position = position;
     return out;
 }
@@ -90,17 +94,21 @@ fn nr_trace(exit: vec3<f32>) -> nr_Hit {
     }
     var hit = false;
     var cap = false;
+    // The eye is inside the solid: march through it to where the ray leaves.
+    var inside = false;
     var steps = 0u;
     if (!empty && t <= t_max) {
         for (; steps < nr_implicit.max_steps; steps++) {
             let d = sdf(origin + direction * t);
-            if (d < nr_implicit.hit_distance) {
+            inside = inside || (steps == 0u && t <= 0.0 && cut < 0 && d < 0.0);
+            let distance = select(d, -d, inside);
+            if (distance < nr_implicit.hit_distance) {
                 hit = true;
                 // Inside the solid where a plane opened it: the cut face.
                 cap = steps == 0u && cut >= 0 && d < 0.0;
                 break;
             }
-            t += d * nr_implicit.step_scale;
+            t += distance * nr_implicit.step_scale;
             if (t > t_max) { break; }
         }
     }
@@ -111,7 +119,9 @@ fn nr_trace(exit: vec3<f32>) -> nr_Hit {
         normal = -normalize(plane.xyz);
     } else if (hit) {
         let gradient = nr_normal(position, nr_implicit.normal_offset);
-        if (dot(gradient, gradient) > 0.0) { normal = normalize(gradient); }
+        // Seen from inside, the face turns toward the eye as a double-sided
+        // mesh's back face does.
+        if (dot(gradient, gradient) > 0.0) { normal = select(1.0, -1.0, inside) * normalize(gradient); }
     }
     return nr_Hit(hit, cap, position, normal, direction, steps);
 }
@@ -132,8 +142,13 @@ fn nr_view_hit(hit: nr_Hit) -> nr_ViewHit {
         world,
         (nr_frame.view * vec4<f32>(world, 1.0)).xyz,
         normalize((nr_frame.view * vec4<f32>(world_normal, 0.0)).xyz),
-        clamp(clip.z / clip.w, 0.0, 1.0),
+        clip.z / clip.w,
     );
+}
+
+// A hit outside the camera's near and far planes is clipped, as a mesh is.
+fn nr_clipped(at: nr_ViewHit) -> bool {
+    return !(at.depth >= 0.0 && at.depth <= 1.0);
 }
 
 struct nr_ColorOut {
@@ -151,7 +166,7 @@ fn nr_fs_implicit(in: nr_BoxOut) -> nr_ColorOut {
     let dxy = max(abs(dpdx(n)), abs(dpdy(n)));
     let geometry_roughness = max(max(dxy.x, dxy.y), dxy.z);
     // A cap is drawn by `nr_fs_implicit_cap` in the display pass, as mesh caps are.
-    if (!hit.hit || hit.cap) { discard; }
+    if (!hit.hit || hit.cap || nr_clipped(at)) { discard; }
     let surface = nr_material(hit.position);
     let v = select(normalize(-at.view_position), vec3<f32>(0.0, 0.0, 1.0), nr_frame.orthographic != 0u);
     let nv = max(dot(n, v), 0.0001);
@@ -175,6 +190,17 @@ fn nr_fs_implicit(in: nr_BoxOut) -> nr_ColorOut {
         specular_light += nr_environment_radiance(v, n, rough) * nr_frame.environment * mix(single_d, single_m, metal)
             + irradiance * mix(multi_d, multi_m, metal);
         diffuse_light += diffuse * irradiance * (1.0 - single_d - multi_d);
+    }
+    // `GROUND_OCCLUSION` of `fs_mesh`, on the indirect light only; a frame
+    // without it carries zero strength.
+    if (nr_frame.ground_occlusion.y > 0.0) {
+        let height = max(dot(at.world, nr_frame.ground.xyz) - nr_frame.ground.w, 0.0);
+        let world_n = (transpose(nr_frame.view) * vec4<f32>(n, 0.0)).xyz;
+        let downward = saturate(0.5 - 0.5 * dot(world_n, nr_frame.ground.xyz));
+        let ao = 1.0 - nr_frame.ground_occlusion.y * exp(-height / nr_frame.ground_occlusion.x)
+            * mix(nr_frame.ground_occlusion.z, 1.0, downward);
+        diffuse_light *= ao;
+        specular_light *= saturate(pow(nv + ao, exp2(-16.0 * rough - 1.0)) - 1.0 + ao);
     }
     let positional_count = bitcast<u32>(nr_frame.display.w);
     for (var i = 0u; i < nr_frame.light_count + positional_count; i++) {
@@ -231,7 +257,7 @@ fn nr_encode_ao_normal(normal: vec3<f32>) -> vec2<f32> {
 fn nr_fs_implicit_ao_depth(in: nr_BoxOut) -> nr_AoDepthOut {
     let hit = nr_trace(in.local_position);
     let at = nr_view_hit(hit);
-    if (!hit.hit || hit.cap) { discard; }
+    if (!hit.hit || hit.cap || nr_clipped(at)) { discard; }
     return nr_AoDepthOut(at.view_position.z, nr_encode_ao_normal(at.view_normal), at.depth);
 }
 
@@ -269,6 +295,6 @@ fn nr_fs_implicit_cap(in: nr_BoxOut) -> nr_CapOut {
     let stripe = 1.0 - smoothstep(half_width - antialias, half_width + antialias, distance);
     let color = mix(nr_srgb_step(surface.color, 20.0), nr_srgb_step(surface.color, -35.0), stripe);
     // After the derivatives, which every fragment of the quad must reach.
-    if (!hit.cap) { discard; }
+    if (!hit.cap || nr_clipped(at)) { discard; }
     return nr_CapOut(vec4<f32>(color, 1.0), at.depth);
 }

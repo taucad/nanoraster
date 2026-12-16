@@ -109,7 +109,7 @@ export type RenderImplicitSurface = {
     readonly roughness?: number;
     readonly metallic?: number;
   };
-  /** Most `sdf` evaluations along one ray, from 1 to 1024. @default 256 */
+  /** Most `sdf` evaluations in one march along a ray, from 1 to 1024; a hit's normal takes four more. @default 256 */
   readonly maxSteps?: number;
   /**
    * Fraction of the returned distance each step advances, above 0 and at most
@@ -146,6 +146,14 @@ const implicitKeys = new Set([
 
 const imageKeys = new Set(['dimension', 'format', 'size', 'texels', 'filter', 'address']);
 
+const bytesPerTexel: Readonly<Record<string, number>> = {
+  r8unorm: 1,
+  r16float: 2,
+  rgba8unorm: 4,
+  'rgba8unorm-srgb': 4,
+  rgba16float: 8,
+};
+
 /**
  * The image list without its texels, which travel after the JSON, and those
  * texels in list order. Range checks stay in render-core.
@@ -170,6 +178,16 @@ const splitImages = (images: unknown): { readonly described: unknown[]; readonly
     const { texels: bytes, ...rest } = image as Record<string, unknown>;
     if (!(bytes instanceof Uint8Array)) {
       throw new TypeError(`implicit.images[${index}].texels must be a Uint8Array`);
+    }
+    // Concatenation erases where one image's texels end, so each length is
+    // checked here; a format or size render-core would refuse is left to it.
+    const { format, size } = rest;
+    const texelBytes = typeof format === 'string' ? bytesPerTexel[format] : undefined;
+    if (texelBytes !== undefined && Array.isArray(size) && size.every((side) => Number.isInteger(side))) {
+      const length = (size as number[]).reduce((product, side) => product * side, texelBytes);
+      if (bytes.byteLength !== length) {
+        throw new TypeError(`implicit.images[${index}].texels must hold ${length} bytes`);
+      }
     }
     described.push(rest);
     texels.push(bytes);
@@ -209,7 +227,8 @@ export const sourceBytes = (source: RenderSource): Uint8Array<ArrayBuffer> => {
     if (unknownKey !== undefined) {
       throw new TypeError(`implicit contains unknown property ${JSON.stringify(unknownKey)}`);
     }
-    const { described, texels } = splitImages('images' in implicit ? implicit.images : []);
+    const images = 'images' in implicit ? implicit.images : undefined;
+    const { described, texels } = splitImages(images === undefined ? [] : images);
     const json = new TextEncoder().encode(
       JSON.stringify({ implicit: { ...implicit, images: described } }, (_key, value: unknown) => {
         if (typeof value === 'number' && !Number.isFinite(value)) {

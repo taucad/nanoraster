@@ -139,11 +139,11 @@ export type RenderImplicitImage =
       readonly dimension: '3d';
       readonly size: readonly [width: number, height: number, depth: number];
     });
-// ImageFields: format, texels (Uint8Array, tightly packed), filter ('linear'), address ('clamp' | 'repeat' | 'mirror')
+// ImageFields: format, texels (Uint8Array, tightly packed), filter ('nearest' | default 'linear'), address ('clamp' | 'repeat' | 'mirror')
 ```
 
 Image `i` is `nr_image_2d_<i>` or `nr_image_3d_<i>` with `nr_image_sampler_<i>`;
-unused slots hold a 1 x 1 placeholder. One mip level, at most 4,096 texels a
+unused slots hold a 1x1 placeholder. One mip level, at most 4,096 texels a
 side in 2D, 256 in 3D and 64 MiB per surface.
 
 ### `RenderImplicitImageFormat`
@@ -878,7 +878,7 @@ values; the table describes each range. Import them so caller-side checks cannot
 | `renderImagePositionalLightIntensityRange` | `readonly [0, 1e9]`                       | candela                     | `lights[].intensity`           |
 | `renderImageSpotAngleRange`                | `readonly [1, 90]`                        | degrees                     | `lights[].angle`               |
 | `renderImageEmitterLightGainRange`         | `readonly [0, 1000]`                      | linear multiplier           | `emitters.lights.gain`         |
-| `renderImplicitMaxSteps`                   | `1024`                                    | `sdf` evaluations per ray   | `implicit.maxSteps`            |
+| `renderImplicitMaxSteps`                   | `1024`                                    | `sdf` evaluations per march | `implicit.maxSteps`            |
 | `renderImplicitMaxImages`                  | `4`                                       | images per surface          | `implicit.images`              |
 
 ```typescript

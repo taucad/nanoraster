@@ -38,6 +38,11 @@ describe('sourceBytes', () => {
     expect(split(bytes).json).toEqual({ implicit: { ...implicit, images: [] } });
   });
 
+  it('should treat undefined images as none', () => {
+    const bytes = sourceBytes({ implicit: { wgsl, bounds, images: undefined } });
+    expect(split(bytes).json).toEqual({ implicit: { wgsl, bounds, images: [] } });
+  });
+
   it('should move image texels after a NUL, in list order', () => {
     const bytes = sourceBytes({
       implicit: {
@@ -92,6 +97,20 @@ describe('sourceBytes', () => {
       [
         { implicit: { wgsl, bounds, images: [{ dimension: '2d', url: 'x', texels: new Uint8Array(1) }] } },
         'implicit.images[0] contains unknown property "url"',
+      ],
+      [{ implicit: { wgsl, bounds, images: null } }, 'implicit.images must be an array'],
+      [
+        {
+          implicit: {
+            wgsl,
+            bounds,
+            images: [
+              { dimension: '2d', format: 'r8unorm', size: [1, 1], texels: new Uint8Array([10, 20]) },
+              { dimension: '2d', format: 'r8unorm', size: [1, 1], texels: new Uint8Array() },
+            ],
+          },
+        },
+        'implicit.images[0].texels must hold 1 bytes',
       ],
     ];
     for (const [source, message] of cases) {
