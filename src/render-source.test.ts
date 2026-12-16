@@ -43,6 +43,19 @@ describe('sourceBytes', () => {
     expect(split(bytes).json).toEqual({ implicit: { wgsl, bounds, images: [] } });
   });
 
+  it('should leave a format or size render-core refuses to render-core', () => {
+    const texels = new Uint8Array(3);
+    for (const image of [
+      { dimension: '2d', format: 'bgra8unorm', size: [1, 1], texels },
+      { dimension: '2d', format: 'constructor', size: [1, 1], texels },
+      { dimension: '2d', format: 'r8unorm', size: 1, texels },
+      { dimension: '2d', format: 'r8unorm', size: [1.5, 2], texels },
+    ]) {
+      const bytes = sourceBytes({ implicit: { wgsl, bounds, images: [image] } } as never);
+      expect(split(bytes).texels).toEqual(texels);
+    }
+  });
+
   it('should move image texels after a NUL, in list order', () => {
     const bytes = sourceBytes({
       implicit: {

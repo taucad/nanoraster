@@ -146,13 +146,13 @@ const implicitKeys = new Set([
 
 const imageKeys = new Set(['dimension', 'format', 'size', 'texels', 'filter', 'address']);
 
-const bytesPerTexel: Readonly<Record<string, number>> = {
-  r8unorm: 1,
-  r16float: 2,
-  rgba8unorm: 4,
-  'rgba8unorm-srgb': 4,
-  rgba16float: 8,
-};
+const bytesPerTexel: ReadonlyMap<unknown, number> = new Map([
+  ['r8unorm', 1],
+  ['r16float', 2],
+  ['rgba8unorm', 4],
+  ['rgba8unorm-srgb', 4],
+  ['rgba16float', 8],
+]);
 
 /**
  * The image list without its texels, which travel after the JSON, and those
@@ -182,7 +182,7 @@ const splitImages = (images: unknown): { readonly described: unknown[]; readonly
     // Concatenation erases where one image's texels end, so each length is
     // checked here; a format or size render-core would refuse is left to it.
     const { format, size } = rest;
-    const texelBytes = typeof format === 'string' ? bytesPerTexel[format] : undefined;
+    const texelBytes = bytesPerTexel.get(format);
     if (texelBytes !== undefined && Array.isArray(size) && size.every((side) => Number.isInteger(side))) {
       const length = (size as number[]).reduce((product, side) => product * side, texelBytes);
       if (bytes.byteLength !== length) {
