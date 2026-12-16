@@ -100,6 +100,9 @@ struct GpuMesh {
     indices: wgpu::Buffer,
     index_count: u32,
     bind_group: wgpu::BindGroup,
+    /// The bounding box of an implicit surface: `bind_group` then holds the
+    /// surface's uniform block and the box draws with the implicit pipelines.
+    implicit: bool,
 }
 
 struct GpuLines {
@@ -130,6 +133,8 @@ pub(crate) struct SceneBuffers {
     features: ShaderFeatures,
     /// Light-source primitive instances, for derived lights.
     emitters: Vec<crate::emitter_lights::EmitterPatch>,
+    /// The implicit surface this scene is, when it is one.
+    implicit: Option<std::sync::Arc<crate::implicit::ImplicitSurface>>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -492,6 +497,11 @@ struct DeviceState {
     /// Keyed on `line_width_px` bits and whether wireframe bias is needed.
     pipelines: Vec<(u64, PipelinePair)>,
     ao_pipelines: Option<AoPipelines>,
+    /// Implicit-surface pipelines by `ImplicitSurface::pipeline_key`, oldest first.
+    implicit_pipelines: Vec<(u64, crate::implicit::ImplicitPipelines)>,
+    /// The implicit surface's group layout and its pipeline layout.
+    implicit_layout: wgpu::BindGroupLayout,
+    implicit_pipeline_layout: wgpu::PipelineLayout,
     bloom_pipelines: Option<crate::bloom::BloomPipelines>,
     /// The gradient and ground output composite, built for the first of them.
     scene_output: Option<crate::scene_output::SceneOutput>,
@@ -1690,6 +1700,11 @@ fn create_pipeline_pair(
 /// The AO depth pass's normal attachment: the viewer's compact octahedral
 /// encoding, two UNORM channels with zero reserved for the background.
 const AO_NORMAL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg8Unorm;
+const IMPLICIT_TARGETS: crate::implicit::ImplicitTargets = crate::implicit::ImplicitTargets {
+    hdr: HDR_FORMAT,
+    depth: DEPTH_FORMAT,
+    ao_normal: AO_NORMAL_FORMAT,
+};
 
 fn create_ao_pipelines(
     device: &wgpu::Device,
@@ -2285,6 +2300,9 @@ impl DeviceState {
             immediate_size: 0,
         });
 
+        let (implicit_layout, implicit_pipeline_layout) =
+            crate::implicit::layouts(&device, &frame_layout, &object_layout);
+
         Ok(Self {
             specialize_anisotropy_sheen,
             device,
@@ -2310,6 +2328,9 @@ impl DeviceState {
             pipeline_layout,
             pipelines: Vec::new(),
             ao_pipelines: None,
+            implicit_pipelines: Vec::new(),
+            implicit_layout,
+            implicit_pipeline_layout,
             bloom_pipelines: None,
             scene_output: None,
             ground_baker: None,
@@ -2457,7 +2478,14 @@ impl Renderer {
                 let mut surfaces = Vec::new();
                 let mut lines = Vec::new();
                 for primitive in &mesh.primitives {
-                    let bind_group = make_bind_group(&primitive.material);
+                    let bind_group = match &scene.implicit {
+                        Some(surface) => surface.bind_group(
+                            device,
+                            &self.state.queue,
+                            &self.state.implicit_layout,
+                        ),
+                        None => make_bind_group(&primitive.material),
+                    };
                     if primitive.mode == MODE_TRIANGLES {
                         let attributes = if primitive.surface_attributes.is_empty() {
                             let mut values = vec![[0.0; 16]; 1];
@@ -2514,6 +2542,7 @@ impl Renderer {
                             }),
                             index_count: primitive.indices.len() as u32,
                             bind_group,
+                            implicit: scene.implicit.is_some(),
                         });
                         continue;
                     }
@@ -2608,6 +2637,7 @@ impl Renderer {
         SceneBuffers {
             features,
             emitters: crate::emitter_lights::patches(scene),
+            implicit: scene.implicit.clone(),
             gpu_assets,
             gpu_instances,
             texture_pixels: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -2624,7 +2654,13 @@ impl Renderer {
         options: &RenderOptions,
     ) -> Result<PresentationBuffers, RenderError> {
         self.counters.presentation_builds += 1;
-        let geometry = crate::section::build(scene, options)?;
+        // An implicit surface's box is no solid to cut: its cap comes from
+        // the field, in the implicit cap pipeline.
+        let geometry = if scene.implicit.is_some() {
+            crate::section::CapGeometry::default()
+        } else {
+            crate::section::build(scene, options)?
+        };
         let device = &self.state.device;
         let cap = (!geometry.indices.is_empty()).then(|| GpuCap {
             vertices: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -2766,6 +2802,82 @@ impl Renderer {
         );
         self.state.pipelines.push((key, pair));
         self.state.pipelines.len() - 1
+    }
+
+    /// The pipelines of one implicit surface, compiled before its first view
+    /// and kept while its source and parameter values repeat.
+    ///
+    /// The caller's WGSL is checked here, before any pass of the plan is
+    /// recorded: a source that does not compile, or a parameter that names no
+    /// constant, is the caller's own mistake and comes back as `shader:` with
+    /// the renderer untouched, never as a `gpu:` failure in the middle of a
+    /// frame. Native wgpu validates inside the create calls; a browser reports
+    /// later, so the wasm build waits on an error scope around them.
+    pub(crate) async fn prepare_implicit(
+        &mut self,
+        surface: &crate::implicit::ImplicitSurface,
+    ) -> Result<(), RenderError> {
+        const MAX_CACHED_IMPLICIT_PIPELINES: usize = 8;
+        if self
+            .state
+            .implicit_pipelines
+            .iter()
+            .any(|(key, _)| *key == surface.pipeline_key)
+        {
+            return Ok(());
+        }
+        // An earlier GPU error belongs to whoever caused it, not to this source.
+        self.take_uncaptured()?;
+        self.counters.pipeline_sets += 1;
+        let state = &self.state;
+        #[cfg(target_arch = "wasm32")]
+        let scope = state.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let pipelines = crate::implicit::ImplicitPipelines::new(
+            &state.device,
+            &state.implicit_pipeline_layout,
+            surface,
+            &IMPLICIT_TARGETS,
+        );
+        #[cfg(target_arch = "wasm32")]
+        if let Some(error) = scope.pop().await {
+            return Err(RenderError::Shader(format!("implicit.wgsl: {error}")));
+        }
+        if let Err(RenderError::Gpu(message)) = self.take_uncaptured() {
+            return Err(RenderError::Shader(format!("implicit.wgsl: {message}")));
+        }
+        let state = &mut self.state;
+        if state.implicit_pipelines.len() >= MAX_CACHED_IMPLICIT_PIPELINES {
+            state.implicit_pipelines.remove(0);
+        }
+        state
+            .implicit_pipelines
+            .push((surface.pipeline_key, pipelines));
+        Ok(())
+    }
+
+    /// The prepared pipelines of `surface`, with its cap pipeline when the
+    /// view clips surfaces.
+    fn implicit_pipelines_for(
+        &mut self,
+        surface: &crate::implicit::ImplicitSurface,
+        cap: bool,
+    ) -> Result<usize, RenderError> {
+        let state = &mut self.state;
+        let index = state
+            .implicit_pipelines
+            .iter()
+            .position(|(key, _)| *key == surface.pipeline_key)
+            .ok_or_else(|| {
+                RenderError::Gpu("implicit surface pipelines were not prepared".into())
+            })?;
+        if cap {
+            state.implicit_pipelines[index].1.ensure_cap(
+                &state.device,
+                &state.implicit_pipeline_layout,
+                &IMPLICIT_TARGETS,
+            );
+        }
+        Ok(index)
     }
 
     fn ensure_ao_pipelines(&mut self, texture_mask: u32) {
@@ -3167,6 +3279,15 @@ impl Renderer {
         }
         let pipeline_index =
             self.ensure_pipelines(line_width_px(options), wireframe, features, emission);
+        let clips_surfaces = options
+            .sections
+            .as_ref()
+            .is_some_and(|sections| sections.clip_surfaces && !sections.planes.is_empty());
+        let implicit_index = scene
+            .implicit
+            .as_deref()
+            .map(|surface| self.implicit_pipelines_for(surface, clips_surfaces))
+            .transpose()?;
         self.state.select_environment(&options.lighting);
         let output_flags =
             crate::scene_output::OutputFlags::of(options, emission.glow, ground_uniform.is_some());
@@ -3219,6 +3340,7 @@ impl Renderer {
         let state = &self.state;
         let targets = state.targets.as_ref().expect("targets ensured above");
         let pair = &state.pipelines[pipeline_index].1;
+        let implicit_pipelines = implicit_index.map(|index| &state.implicit_pipelines[index].1);
         #[cfg(all(feature = "bench", not(target_arch = "wasm32")))]
         let mut probe = profile::Probe::new(
             &state.device,
@@ -3471,11 +3593,12 @@ impl Renderer {
             );
             if stage == 0 {
                 for (instance, mesh) in &opaque {
-                    pass.set_pipeline(pair.surfaces.get(
-                        &state.device,
-                        false,
-                        mesh.constant_attributes,
-                    ));
+                    pass.set_pipeline(match implicit_pipelines {
+                        Some(implicit) if mesh.implicit => &implicit.surface,
+                        _ => pair
+                            .surfaces
+                            .get(&state.device, false, mesh.constant_attributes),
+                    });
                     draw_surface(&mut pass, instance, mesh);
                 }
                 if has_transmission && options.lines {
@@ -3564,10 +3687,10 @@ impl Renderer {
                 pass.set_bind_group(0, &state.frame_bind_group, &[]);
                 pass.set_bind_group(3, &empty_resources, &[]);
                 for (instance, mesh) in &opaque {
-                    pass.set_pipeline(if mesh.constant_attributes {
-                        &pipelines.depth_constant_mesh
-                    } else {
-                        &pipelines.depth_mesh
+                    pass.set_pipeline(match implicit_pipelines {
+                        Some(implicit) if mesh.implicit => &implicit.ao_depth,
+                        _ if mesh.constant_attributes => &pipelines.depth_constant_mesh,
+                        _ => &pipelines.depth_mesh,
                     });
                     draw_surface(&mut pass, instance, mesh);
                 }
@@ -3803,6 +3926,16 @@ impl Renderer {
                     pass.set_vertex_buffer(0, cap.vertices.slice(..));
                     pass.set_index_buffer(cap.indices.slice(..), wgpu::IndexFormat::Uint32);
                     pass.draw_indexed(0..cap.index_count, 0, 0..1);
+                }
+                // An implicit surface's cap is drawn from the field, where
+                // a mesh's comes from its cut outline.
+                if let Some(cap) = implicit_pipelines.and_then(|implicit| implicit.cap.as_ref()) {
+                    pass.set_pipeline(cap);
+                    for (instance, mesh) in opaque.iter().filter(|(_, mesh)| mesh.implicit) {
+                        draw_surface(&mut pass, instance, mesh);
+                    }
+                    pass.set_bind_group(1, &state.default_material, &[]);
+                    pass.set_bind_group(2, &state.identity_object, &[]);
                 }
                 // An opaque background lies under the surfaces and caps
                 // before FXAA, and the glow over them, as the viewer's scene
@@ -4801,6 +4934,7 @@ mod tests {
             topology_diagnostics: Vec::new(),
             texture_pixels: vec![u32::MAX],
             bounds: Some((min.to_array(), max.to_array())),
+            implicit: None,
         }
     }
 
@@ -4836,6 +4970,7 @@ mod tests {
             topology_diagnostics: Vec::new(),
             texture_pixels: vec![u32::MAX],
             bounds: Some(([-3.0, -1.0, -2.0], [5.0, 4.0, 3.0])),
+            implicit: None,
         }
     }
 
@@ -4887,6 +5022,7 @@ mod tests {
             topology_diagnostics: Vec::new(),
             texture_pixels: vec![u32::MAX],
             bounds: Some(([-1.0, -1.0, -0.5], [1.0, 1.0, 0.0])),
+            implicit: None,
         }
     }
 
@@ -4926,6 +5062,7 @@ mod tests {
             topology_diagnostics: Vec::new(),
             texture_pixels: vec![u32::MAX],
             bounds: Some(([-1.0; 3], [1.0; 3])),
+            implicit: None,
         }
     }
 

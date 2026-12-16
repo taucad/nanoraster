@@ -53,6 +53,8 @@ expectTypeOf<keyof RenderModule>().toEqualTypeOf<
   | 'renderImageViewIdPattern'
   | 'renderImageZoomRange'
   | 'renderImages'
+  | 'renderImplicitMaxImages'
+  | 'renderImplicitMaxSteps'
   | 'orbitFromDirection'
 >();
 
@@ -825,3 +827,43 @@ void ({
   // @ts-expect-error unknown tone mapping operator
   toneMapping: 'agx',
 } as const satisfies ImageOptions);
+
+// An implicit surface is a render source beside GLB bytes, on every render
+// entry point; its images are a tagged union on `dimension`.
+const implicitSurface = {
+  wgsl: 'fn sdf(p: vec3f) -> f32 { return length(p) - 0.5; }',
+  bounds: { min: [-1, -1, -1], max: [1, 1, 1] },
+  parameters: { radius: 0.5 },
+  material: { color: [0.8, 0.2, 0.2], roughness: 0.4 },
+  maxSteps: renderModule.renderImplicitMaxSteps,
+  stepScale: 0.8,
+  images: [
+    {
+      dimension: '2d',
+      format: 'rgba8unorm-srgb',
+      size: [2, 2],
+      texels: new Uint8Array(16),
+      address: 'repeat',
+    },
+    { dimension: '3d', format: 'r16float', size: [2, 2, 2], texels: new Uint8Array(16), filter: 'nearest' },
+  ],
+} as const satisfies renderModule.RenderImplicitSurface;
+const implicitSource = { implicit: implicitSurface } satisfies renderModule.RenderSource;
+expectTypeOf(
+  renderImage(implicitSource, { format: 'png' }),
+).resolves.toEqualTypeOf<renderModule.RenderedImageFile>();
+void renderImages(implicitSource, { format: 'png', views: [{ id: 'front' }] });
+expectTypeOf<renderModule.RenderImplicitImageFormat>().toEqualTypeOf<
+  'r8unorm' | 'rgba8unorm' | 'rgba8unorm-srgb' | 'r16float' | 'rgba16float'
+>();
+expectTypeOf<renderModule.RenderFailureCode>().extract<'shader'>().toEqualTypeOf<'shader'>();
+// @ts-expect-error a 2D image takes two sides
+const flatVolume: renderModule.RenderImplicitImage = {
+  dimension: '2d',
+  format: 'r8unorm',
+  size: [1, 1, 1],
+  texels: new Uint8Array(1),
+};
+void flatVolume;
+// @ts-expect-error a source is GLB bytes or `{ implicit }`, nothing else
+void renderImage({ wgsl: implicitSurface.wgsl }, { format: 'png' });

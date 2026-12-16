@@ -304,7 +304,7 @@ fn fs_pool(in: ScreenOut) -> FloorOut {
 // after the backdrop, as the viewer adds its glow after the page restore.
 @fragment
 fn fs_backdrop_glow(in: ScreenOut) -> @location(0) vec4<f32> {
-    return vec4<f32>(saturate(tone_map(textureSampleLevel(glow_scene, scene_sampler, in.uv, 0.0).rgb,
+    return vec4<f32>(saturate(nr_tone_map(textureSampleLevel(glow_scene, scene_sampler, in.uv, 0.0).rgb,
         frame.exposure, bitcast<u32>(frame.display.y))), 0.0);
 }
 
@@ -327,7 +327,7 @@ fn fs_output_scene(in: ScreenOut) -> @location(0) vec4<f32> {
         color = over_scene_background(in, background);
     }
     if (OUTPUT_GLOW) {
-        let glow = saturate(tone_map(textureSampleLevel(glow_scene, scene_sampler, in.uv, 0.0).rgb,
+        let glow = saturate(nr_tone_map(textureSampleLevel(glow_scene, scene_sampler, in.uv, 0.0).rgb,
             frame.exposure, bitcast<u32>(frame.display.y)));
         let coverage = max(glow.r, max(glow.g, glow.b));
         color = vec4<f32>(color.rgb * (1.0 - glow) + glow, color.a + coverage * (1.0 - color.a));

@@ -40,16 +40,16 @@ attach stage timings.
 
 ### `renderImage`
 
-Render one GLB camera view to one owned output.
+Render one camera view of a GLB or an implicit surface to one owned output.
 
 ```typescript
 export declare const renderImage: (
-  glb: Uint8Array<ArrayBuffer>,
+  source: RenderSource,
   options: RenderImageOptions,
 ) => Promise<RenderedImageFile>;
 ```
 
-- **Parameters:** owned GLB bytes and one validated render request.
+- **Parameters:** owned GLB bytes or `{ implicit }`, and one validated render request.
 - **Returns:** a newly allocated `render.<format>` file with the resolved
   width and height.
 - **Throws:** `RenderError` for invalid requests, malformed GLB data, GPU faults,
@@ -63,17 +63,17 @@ const image = await renderImage(glb, { format: 'webp', width: 512 });
 
 ### `renderImages`
 
-Parse and upload a GLB once, then render an ordered set of identified views,
+Parse and upload a source once, then render an ordered set of identified views,
 each able to override `width`, `height`, `format` and `quality`.
 
 ```typescript
 export declare const renderImages: <const Options extends RenderImagesOptions>(
-  glb: Uint8Array<ArrayBuffer>,
+  source: RenderSource,
   options: StrictRenderImagesOptions<Options>,
 ) => Promise<RenderedImagesResult<Options>>;
 ```
 
-- **Parameters:** owned GLB bytes and shared settings with a non-empty view tuple.
+- **Parameters:** a source as `renderImage` takes it, and shared settings with a non-empty view tuple.
 - **Returns:** a tuple that preserves the input view IDs and order. Each
   entry's MIME type follows its own `format` override.
 - **Throws:** as `renderImage`, or when the returned images do not match the views.
@@ -85,6 +85,76 @@ const [iso, front] = await renderImages(glb, {
   format: 'webp',
   views: [{ id: 'iso' }, { id: 'front', camera: { framing: 'fit', direction: [1, 0, 0] } }],
 });
+```
+
+## Implicit surfaces
+
+A render source is GLB bytes or one implicit surface: WGSL that defines a
+signed-distance function. [Render implicit surfaces](guides/render-implicit-surfaces)
+shows the contract in use.
+
+### `RenderSource`
+
+```typescript
+export type RenderSource = Uint8Array<ArrayBuffer> | { readonly implicit: RenderImplicitSurface };
+```
+
+### `RenderImplicitSurface`
+
+```typescript
+export type RenderImplicitSurface = {
+  readonly wgsl: string;
+  readonly bounds: { readonly min: RenderVector3; readonly max: RenderVector3 };
+  readonly transform?: readonly number[];
+  readonly parameters?: Readonly<Record<string, number>>;
+  readonly material?: {
+    readonly color?: RenderVector3;
+    readonly roughness?: number;
+    readonly metallic?: number;
+  };
+  readonly maxSteps?: number;
+  readonly stepScale?: number;
+  readonly hitDistance?: number;
+  readonly images?: readonly RenderImplicitImage[];
+};
+```
+
+- `wgsl` defines `fn sdf(p: vec3f) -> f32` and may define `fn material(p: vec3f)`
+  returning `color`, `roughness` and `metallic`. It declares no entry point,
+  no binding and no `nr_` name.
+- A source `material` always shades the surface and its section caps;
+  `material` here shades only a source without one.
+- `parameters` set the source's `override` constants by name. A new value set
+  compiles a pipeline.
+- `transform` is a column-major 4x4 into the scene; `maxSteps` runs 1 to 1,024
+  (default 256), `stepScale` above 0 to 1, `hitDistance` defaults to 1e-4 of
+  the bounds diagonal.
+
+### `RenderImplicitImage`
+
+```typescript
+export type RenderImplicitImage =
+  | (ImageFields & { readonly dimension: '2d'; readonly size: readonly [width: number, height: number] })
+  | (ImageFields & {
+      readonly dimension: '3d';
+      readonly size: readonly [width: number, height: number, depth: number];
+    });
+// ImageFields: format, texels (Uint8Array, tightly packed), filter ('linear'), address ('clamp' | 'repeat' | 'mirror')
+```
+
+Image `i` is `nr_image_2d_<i>` or `nr_image_3d_<i>` with `nr_image_sampler_<i>`;
+unused slots hold a 1 x 1 placeholder. One mip level, at most 4,096 texels a
+side in 2D, 256 in 3D and 64 MiB per surface.
+
+### `RenderImplicitImageFormat`
+
+```typescript
+export type RenderImplicitImageFormat =
+  | 'r8unorm'
+  | 'rgba8unorm'
+  | 'rgba8unorm-srgb'
+  | 'r16float'
+  | 'rgba16float';
 ```
 
 ## Encode pixels
@@ -141,12 +211,9 @@ methods match the module functions, byte for byte on the same adapter.
 
 ```typescript
 export type Renderer = {
-  readonly renderImage: (
-    glb: Uint8Array<ArrayBuffer>,
-    options: RenderImageOptions,
-  ) => Promise<RenderedImageFile>;
+  readonly renderImage: (source: RenderSource, options: RenderImageOptions) => Promise<RenderedImageFile>;
   readonly renderImages: <const Options extends RenderImagesOptions>(
-    glb: Uint8Array<ArrayBuffer>,
+    source: RenderSource,
     options: StrictRenderImagesOptions<Options>,
   ) => Promise<RenderedImagesResult<Options>>;
   readonly dispose: () => void;
@@ -730,6 +797,7 @@ export type RenderFailureCode =
   | 'gpu'
   | 'parse'
   | 'encode'
+  | 'shader'
   | 'unknown';
 ```
 
@@ -741,6 +809,7 @@ export type RenderFailureCode =
 | `gpu`                 | Another adapter, driver, or render-pass failure occurred.    | Treat as transient unless host diagnostics prove otherwise. |
 | `parse`               | GLB bytes or request options violated the input contract.    | Fix the input before retrying.                              |
 | `encode`              | The selected encoder could not produce the requested image.  | Fix the format or background before retrying.               |
+| `shader`              | An implicit surface's WGSL failed to compile.                | Fix the source; `message` carries the compiler's text.      |
 | `unknown`             | The thrown value had no recognised failure tag.              | Inspect `message` and preserve the original context.        |
 
 ### `RenderError`
@@ -809,6 +878,8 @@ values; the table describes each range. Import them so caller-side checks cannot
 | `renderImagePositionalLightIntensityRange` | `readonly [0, 1e9]`                       | candela                     | `lights[].intensity`           |
 | `renderImageSpotAngleRange`                | `readonly [1, 90]`                        | degrees                     | `lights[].angle`               |
 | `renderImageEmitterLightGainRange`         | `readonly [0, 1000]`                      | linear multiplier           | `emitters.lights.gain`         |
+| `renderImplicitMaxSteps`                   | `1024`                                    | `sdf` evaluations per ray   | `implicit.maxSteps`            |
+| `renderImplicitMaxImages`                  | `4`                                       | images per surface          | `implicit.images`              |
 
 ```typescript
 import { renderImageDimensionRange } from 'nanoraster';
@@ -904,3 +975,7 @@ The simultaneous retained-half-space plane cap for one request.
 ### `renderImageSpotAngleRange`
 
 ### `renderImageEmitterLightGainRange`
+
+### `renderImplicitMaxSteps`
+
+### `renderImplicitMaxImages`

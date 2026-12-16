@@ -2,6 +2,8 @@
 
 import { createRenderedImageFile, type RenderedImageFile } from '#image-file.js';
 import { RenderError } from '#render-error.js';
+import type { RenderSource } from '#render-source.js';
+import { sourceBytes } from '#render-source.js';
 import type { RenderImageOptions } from '#options.js';
 import { imageFileName, toImageRequestJson } from '#options.js';
 import { renderRaw } from '#renderer.js';
@@ -44,21 +46,21 @@ export const toRenderedImageFile = (
   });
 
 /**
- * Render a kernel GLB to one owned `render.<format>` image, or to the raw
+ * Render a GLB or an implicit surface to one owned `render.<format>` image, or to the raw
  * frame itself with `format: 'raw'`.
  *
  * @public
- * @param glb - Binary glTF bytes with owned `ArrayBuffer` storage
+ * @param source - Binary glTF bytes with owned `ArrayBuffer` storage, or one implicit surface
  * @param options - Camera, format, background, and optional axis-indicator settings
  * @returns The output file: encoded bytes, or straight-alpha RGBA8 for `'raw'`
  */
 export const renderImage = async (
-  glb: Uint8Array<ArrayBuffer>,
+  source: RenderSource,
   options: RenderImageOptions,
 ): Promise<RenderedImageFile> => {
   let bytes: Uint8Array<ArrayBuffer>;
   try {
-    bytes = await renderRaw(glb, serializeImageOptions(options));
+    bytes = await renderRaw(sourceBytes(source), serializeImageOptions(options));
   } catch (error) {
     throw RenderError.from(error);
   }

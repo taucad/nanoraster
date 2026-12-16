@@ -54,10 +54,15 @@ const countWords = (source: string): number => source.split(/\s+/u).filter(Boole
 // (preset, analytic environment, surround, card) and the environment union's
 // own summary, and two constants with five, each with its heading, summary and
 // constants row: measured 3,718 / 13,963.
+// The implicit-surface input adds the source union, the surface and image
+// types with their rules, the `shader` failure row, two constants and the
+// render signatures' new parameter to `api.mdx` (measured 4,081), and one task
+// guide for the WGSL contract, images, caps and bad sources (479): 14,804.
 const pageCeilings: Readonly<Record<string, number>> = {
-  'api.mdx': 3_720,
+  'api.mdx': 4_081,
   'guides/choose-visible-geometry.mdx': 373,
   'guides/render-section-views.mdx': 360,
+  'guides/render-implicit-surfaces.mdx': 480,
   'guides/format-and-annotate.mdx': 830,
   'guides/frame-the-model.mdx': 620,
   'guides/handle-render-failures.mdx': 560,
@@ -73,7 +78,7 @@ const pageCeilings: Readonly<Record<string, number>> = {
   'install.mdx': 740,
   'tutorial.mdx': 696,
 };
-const siteCeiling = 13_965;
+const siteCeiling = 14_805;
 
 const pages = globSync('**/*.mdx', { cwd: docsDir })
   .toSorted()

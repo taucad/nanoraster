@@ -65,7 +65,7 @@ const LOD_MIN: u32 = 4;
 const EXTRA_LODS: u32 = 6;
 /// Three r184's WebGPU `PMREMGenerator` GGX sample count.
 const GGX_SAMPLES: u32 = 512;
-/// Size of the packed map, as `cube_uv` addresses it.
+/// Size of the packed map, as `nr_cube_uv` addresses it.
 const MAP_SIZE: [u32; 2] = [768, 1024];
 
 /// `Level` in `cards.wgsl`.
@@ -231,7 +231,7 @@ fn environment_words(
     )
 }
 
-/// Prefilter an analytic environment into the packed map `cube_uv` reads, as
+/// Prefilter an analytic environment into the packed map `nr_cube_uv` reads, as
 /// Three's `PMREMGenerator` filters the viewer's baked environment: each GGX
 /// step reads the previous level. The caller keeps the result for the last
 /// environment only, so a changed surround or cards runs this again.
@@ -402,7 +402,7 @@ mod tests {
     use crate::{AnalyticEnvironment, EnvironmentCard, EnvironmentSurround};
     use serde_json::Value;
 
-    /// `cube_uv`'s placement of mip `mip` in the packed map: tile size and
+    /// `nr_cube_uv`'s placement of mip `mip` in the packed map: tile size and
     /// block origin. The prefilter must write each level exactly there.
     fn cube_uv_block(mip: f32) -> (f32, [f32; 2]) {
         let size = mip.max(4.0).exp2();

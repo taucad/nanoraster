@@ -2406,6 +2406,7 @@ mod tests {
             topology_diagnostics: Vec::new(),
             texture_pixels: vec![u32::MAX],
             bounds: Some(([-1.0; 3], [1.0; 3])),
+            implicit: None,
         }
     }
 
@@ -2452,6 +2453,7 @@ mod tests {
             topology_diagnostics: Vec::new(),
             texture_pixels: vec![u32::MAX],
             bounds: Some(([-0.01; 3], [0.01; 3])),
+            implicit: None,
         }
     }
 
@@ -2599,6 +2601,7 @@ mod tests {
             topology_diagnostics: Vec::new(),
             texture_pixels: vec![u32::MAX],
             bounds: None,
+            implicit: None,
         }
     }
 
@@ -3412,6 +3415,7 @@ mod tests {
             topology_diagnostics: Vec::new(),
             texture_pixels: vec![u32::MAX],
             bounds: Some(([0.0; 3], [1.0; 3])),
+            implicit: None,
         };
         // Same-direction and ambiguous seams lying in the plane: sliced,
         // and with nothing crossing the plane there is nothing to draw.

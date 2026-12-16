@@ -16,6 +16,13 @@ export { createRenderer } from '#create-renderer.js';
 export type { CreateRendererOptions, Renderer } from '#create-renderer.js';
 export { describeAdapter } from '#describe-adapter.js';
 export type { AdapterInfo } from '#describe-adapter.js';
+export { renderImplicitMaxImages, renderImplicitMaxSteps } from '#render-source.js';
+export type {
+  RenderImplicitImage,
+  RenderImplicitImageFormat,
+  RenderImplicitSurface,
+  RenderSource,
+} from '#render-source.js';
 export { RenderError } from '#render-error.js';
 export type { RenderFailureCode } from '#render-error.js';
 export { imageMimeTypes } from '#image-file.js';

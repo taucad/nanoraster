@@ -1059,6 +1059,7 @@ mod tests {
             topology_diagnostics: Vec::new(),
             texture_pixels: vec![u32::MAX],
             bounds: Some((min, max)),
+            implicit: None,
         }
     }
 
@@ -2116,6 +2117,7 @@ mod tests {
             topology_diagnostics: Vec::new(),
             texture_pixels: vec![u32::MAX],
             bounds: None,
+            implicit: None,
         };
         let options = RenderOptions::default();
         assert!(

@@ -78,6 +78,9 @@ pub(crate) struct Scene {
     /// Exact world-space bounds over vertices referenced by draw indices.
     /// Computed after parsing; geometry and instance transforms remain immutable thereafter.
     pub(crate) bounds: Option<([f32; 3], [f32; 3])>,
+    /// Set when the scene is one implicit surface: its single box primitive
+    /// then draws through the implicit pipelines instead of the mesh ones.
+    pub(crate) implicit: Option<std::sync::Arc<crate::implicit::ImplicitSurface>>,
 }
 
 /// Scoped bounds/camera scratch, shared across instances and camera views.
@@ -987,6 +990,7 @@ fn parse_glb_impl(bytes: &[u8], sections_requested: bool) -> Result<Scene, Strin
             topology_diagnostics: Vec::new(),
             texture_pixels,
             bounds: None,
+            implicit: None,
         });
     };
 
@@ -1054,6 +1058,7 @@ fn parse_glb_impl(bytes: &[u8], sections_requested: bool) -> Result<Scene, Strin
         topology_diagnostics,
         texture_pixels,
         bounds: None,
+        implicit: None,
     };
     let mut bounds: Option<(Vec3, Vec3)> = None;
     UniquePositions::new(&scene).for_each_draw_position(&mut |position| match &mut bounds {
@@ -2922,6 +2927,7 @@ mod tests {
             topology_diagnostics: Vec::new(),
             texture_pixels: vec![u32::MAX],
             bounds: None,
+            implicit: None,
         };
         assert!(scene.for_each_draw_position(&mut drop).is_err());
         let mut visited = false;

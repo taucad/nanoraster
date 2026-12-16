@@ -5,6 +5,7 @@
     "place-the-camera",
     "choose-visible-geometry",
     "render-section-views",
+    "render-implicit-surfaces",
     "render-multiple-views",
     "reuse-the-renderer",
     "format-and-annotate",

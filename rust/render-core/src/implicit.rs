@@ -1,0 +1,1083 @@
+//! Implicit surfaces: a signed-distance function in caller-supplied WGSL,
+//! sphere-traced inside its bounding box into the same colour, depth and AO
+//! targets the glTF surfaces draw to. The caller's source is compiled
+//! unmodified between NanoRaster's own static shader parts; the surface is
+//! then lit, occluded, tone-mapped and encoded exactly like a mesh, and a
+//! section plane that opens it draws a cap in the surface's colour.
+//!
+//! One surface per scene, opaque; ground shadow, edge lines and emitters do
+//! not apply to it.
+
+use std::hash::{Hash, Hasher};
+
+use glam::{Mat4, Vec3};
+use serde::Deserialize;
+use wgpu::util::DeviceExt;
+
+use crate::glb::{self, MODE_TRIANGLES, Material, MeshAsset, MeshInstance, Primitive};
+
+/// Hard ceiling of `maxSteps`: the cost of one pixel is at most this many
+/// `sdf` evaluations per march (the colour pass and the AO pass each march).
+pub(crate) const MAX_STEPS: u32 = 1024;
+const DEFAULT_STEPS: u32 = 256;
+/// Largest accepted source, in bytes.
+const MAX_SOURCE_BYTES: usize = 1 << 20;
+const UNIFORM_FLOATS: usize = 48;
+/// Image slots of `implicit_head.wgsl`.
+pub(crate) const MAX_IMAGES: usize = 4;
+const MAX_IMAGE_2D_SIDE: u32 = 4096;
+const MAX_IMAGE_3D_SIDE: u32 = 256;
+/// Texel bytes across all images of one surface.
+const MAX_IMAGE_BYTES: usize = 64 << 20;
+/// Names a caller's source may not declare an attribute with: an entry point
+/// or a resource binding would claim part of NanoRaster's pipeline.
+const RESERVED_ATTRIBUTES: [&str; 5] = ["vertex", "fragment", "compute", "group", "binding"];
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Bounds {
+    min: [f32; 3],
+    max: [f32; 3],
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ConstantMaterial {
+    #[serde(default = "default_color")]
+    color: [f32; 3],
+    #[serde(default = "default_roughness")]
+    roughness: f32,
+    #[serde(default)]
+    metallic: f32,
+}
+
+fn default_color() -> [f32; 3] {
+    [0.8; 3]
+}
+
+fn default_roughness() -> f32 {
+    0.5
+}
+
+impl Default for ConstantMaterial {
+    fn default() -> Self {
+        Self {
+            color: default_color(),
+            roughness: default_roughness(),
+            metallic: 0.0,
+        }
+    }
+}
+
+/// Texel formats an image may have. All five filter on every WebGPU device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
+pub(crate) enum ImageFormat {
+    #[serde(rename = "r8unorm")]
+    R8Unorm,
+    #[serde(rename = "rgba8unorm")]
+    Rgba8Unorm,
+    #[serde(rename = "rgba8unorm-srgb")]
+    Rgba8UnormSrgb,
+    #[serde(rename = "r16float")]
+    R16Float,
+    #[serde(rename = "rgba16float")]
+    Rgba16Float,
+}
+
+impl ImageFormat {
+    fn bytes_per_texel(self) -> usize {
+        match self {
+            Self::R8Unorm => 1,
+            Self::R16Float => 2,
+            Self::Rgba8Unorm | Self::Rgba8UnormSrgb => 4,
+            Self::Rgba16Float => 8,
+        }
+    }
+
+    fn wgpu(self) -> wgpu::TextureFormat {
+        match self {
+            Self::R8Unorm => wgpu::TextureFormat::R8Unorm,
+            Self::Rgba8Unorm => wgpu::TextureFormat::Rgba8Unorm,
+            Self::Rgba8UnormSrgb => wgpu::TextureFormat::Rgba8UnormSrgb,
+            Self::R16Float => wgpu::TextureFormat::R16Float,
+            Self::Rgba16Float => wgpu::TextureFormat::Rgba16Float,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum ImageDimension {
+    #[serde(rename = "2d")]
+    D2,
+    #[serde(rename = "3d")]
+    D3,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum ImageFilter {
+    Nearest,
+    #[default]
+    Linear,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum ImageAddress {
+    #[default]
+    Clamp,
+    Repeat,
+    Mirror,
+}
+
+/// One image as the façade describes it; its texels follow the JSON.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ImageRequest {
+    dimension: ImageDimension,
+    format: ImageFormat,
+    size: Vec<u32>,
+    #[serde(default)]
+    filter: ImageFilter,
+    #[serde(default)]
+    address: ImageAddress,
+}
+
+/// One validated image of an implicit surface.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ImplicitImage {
+    dimension: ImageDimension,
+    format: ImageFormat,
+    size: [u32; 3],
+    filter: ImageFilter,
+    address: ImageAddress,
+    texels: Vec<u8>,
+}
+
+/// The request shape of one implicit surface, as the façade serialises it.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ImplicitRequest {
+    wgsl: String,
+    bounds: Bounds,
+    /// Column-major local-to-world matrix; identity when absent.
+    transform: Option<[f32; 16]>,
+    /// Values for the source's `override` declarations, by name.
+    #[serde(default)]
+    parameters: std::collections::BTreeMap<String, f64>,
+    material: Option<ConstantMaterial>,
+    max_steps: Option<u32>,
+    step_scale: Option<f32>,
+    hit_distance: Option<f32>,
+    #[serde(default)]
+    images: Vec<ImageRequest>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SourceRequest {
+    implicit: ImplicitRequest,
+}
+
+/// One validated implicit surface.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ImplicitSurface {
+    wgsl: String,
+    /// Whether the source defines `material`, which then shades it; the
+    /// constant material shades a source without one.
+    source_material: bool,
+    parameters: Vec<(String, f64)>,
+    uniform: [f32; UNIFORM_FLOATS],
+    images: Vec<ImplicitImage>,
+    /// Identity of the compiled pipelines: source, parameter values and the
+    /// material route. Everything else is a uniform or a bound resource.
+    pub(crate) pipeline_key: u64,
+}
+
+/// True when `bytes` is an implicit-surface source rather than a GLB: the
+/// façade sends it as UTF-8 JSON, and a GLB starts with the `glTF` magic.
+pub(crate) fn is_implicit_source(bytes: &[u8]) -> bool {
+    bytes
+        .iter()
+        .find(|byte| !byte.is_ascii_whitespace())
+        .is_some_and(|byte| *byte == b'{')
+}
+
+fn identifier(name: &str) -> bool {
+    let mut characters = name.chars();
+    characters
+        .next()
+        .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
+        && characters.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// The source's words and punctuation, comments skipped (block comments
+/// nest, as WGSL's do). Enough to find declarations and attributes; the
+/// compiler checks everything else.
+fn tokens(source: &str) -> Vec<&str> {
+    let bytes = source.as_bytes();
+    let mut tokens = Vec::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte == b'/' && bytes.get(index + 1) == Some(&b'/') {
+            while index < bytes.len() && bytes[index] != b'\n' {
+                index += 1;
+            }
+        } else if byte == b'/' && bytes.get(index + 1) == Some(&b'*') {
+            let mut depth = 1;
+            index += 2;
+            while index < bytes.len() && depth > 0 {
+                if bytes[index] == b'/' && bytes.get(index + 1) == Some(&b'*') {
+                    depth += 1;
+                    index += 1;
+                } else if bytes[index] == b'*' && bytes.get(index + 1) == Some(&b'/') {
+                    depth -= 1;
+                    index += 1;
+                }
+                index += 1;
+            }
+        } else if byte.is_ascii_alphabetic() || byte == b'_' {
+            let start = index;
+            while index < bytes.len()
+                && (bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_')
+            {
+                index += 1;
+            }
+            tokens.push(&source[start..index]);
+        } else if byte.is_ascii_whitespace() || !byte.is_ascii() {
+            index += 1;
+        } else {
+            tokens.push(&source[index..=index]);
+            index += 1;
+        }
+    }
+    tokens
+}
+
+/// Whether the token stream declares a function called `name`.
+fn declares_function(tokens: &[&str], name: &str) -> bool {
+    tokens.windows(2).any(|pair| pair == ["fn", name])
+}
+
+/// The first attribute that would make the source own an entry point or a
+/// binding, if any.
+fn reserved_attribute<'a>(tokens: &[&'a str]) -> Option<&'a str> {
+    tokens
+        .windows(2)
+        .find(|pair| pair[0] == "@" && RESERVED_ATTRIBUTES.contains(&pair[1]))
+        .map(|pair| pair[1])
+}
+
+/// The first module-scope-looking declaration under the reserved prefix.
+fn reserved_declaration<'a>(tokens: &[&'a str]) -> Option<&'a str> {
+    tokens
+        .windows(2)
+        .find(|pair| {
+            matches!(
+                pair[0],
+                "fn" | "struct" | "const" | "override" | "alias" | "var"
+            ) && pair[1].starts_with("nr_")
+        })
+        .map(|pair| pair[1])
+}
+
+/// Split the façade's source into its JSON and the image texels that follow
+/// it. JSON text never holds a raw NUL, so the first one is the boundary.
+fn split_source(bytes: &[u8]) -> (&[u8], &[u8]) {
+    match bytes.iter().position(|byte| *byte == 0) {
+        Some(boundary) => (&bytes[..boundary], &bytes[boundary + 1..]),
+        None => (bytes, &[]),
+    }
+}
+
+fn parse_images(
+    requests: Vec<ImageRequest>,
+    mut texels: &[u8],
+) -> Result<Vec<ImplicitImage>, String> {
+    if requests.len() > MAX_IMAGES {
+        return Err(format!("implicit.images holds at most {MAX_IMAGES} images"));
+    }
+    let mut total = 0usize;
+    let mut images = Vec::with_capacity(requests.len());
+    for (index, request) in requests.into_iter().enumerate() {
+        let (axes, side) = match request.dimension {
+            ImageDimension::D2 => (2, MAX_IMAGE_2D_SIDE),
+            ImageDimension::D3 => (3, MAX_IMAGE_3D_SIDE),
+        };
+        if request.size.len() != axes || request.size.iter().any(|s| !(1..=side).contains(s)) {
+            return Err(format!(
+                "implicit.images[{index}].size must hold {axes} sides from 1 to {side}"
+            ));
+        }
+        let size = [
+            request.size[0],
+            request.size[1],
+            request.size.get(2).copied().unwrap_or(1),
+        ];
+        let length =
+            size.iter().map(|s| *s as usize).product::<usize>() * request.format.bytes_per_texel();
+        total += length;
+        if total > MAX_IMAGE_BYTES {
+            return Err(format!(
+                "implicit.images hold more than {MAX_IMAGE_BYTES} bytes of texels"
+            ));
+        }
+        if texels.len() < length {
+            return Err(format!(
+                "implicit.images[{index}].texels must hold {length} bytes"
+            ));
+        }
+        let (own, rest) = texels.split_at(length);
+        texels = rest;
+        images.push(ImplicitImage {
+            dimension: request.dimension,
+            format: request.format,
+            size,
+            filter: request.filter,
+            address: request.address,
+            texels: own.to_vec(),
+        });
+    }
+    if !texels.is_empty() {
+        return Err("implicit.images: texels left over after the last image".into());
+    }
+    Ok(images)
+}
+
+impl ImplicitSurface {
+    /// Parse and validate the façade's implicit-surface source, then build the
+    /// scene that carries it: one opaque box primitive, so camera fitting,
+    /// clipping planes and AO see the surface's bounds like any mesh's.
+    pub(crate) fn parse_scene(bytes: &[u8]) -> Result<glb::Scene, String> {
+        let (json, texels) = split_source(bytes);
+        let request: SourceRequest =
+            serde_json::from_slice(json).map_err(|error| format!("implicit surface: {error}"))?;
+        let request = request.implicit;
+        if request.wgsl.len() > MAX_SOURCE_BYTES {
+            return Err(format!(
+                "implicit.wgsl is {} bytes; the limit is {MAX_SOURCE_BYTES}",
+                request.wgsl.len()
+            ));
+        }
+        let tokens = tokens(&request.wgsl);
+        if !declares_function(&tokens, "sdf") {
+            return Err("implicit.wgsl must define `fn sdf(p: vec3f) -> f32`".into());
+        }
+        if let Some(attribute) = reserved_attribute(&tokens) {
+            return Err(format!(
+                "implicit.wgsl may not use `@{attribute}`: NanoRaster owns the entry points and bindings"
+            ));
+        }
+        if let Some(name) = reserved_declaration(&tokens) {
+            return Err(format!(
+                "implicit.wgsl may not declare `{name}`: the `nr_` prefix is NanoRaster's"
+            ));
+        }
+        let min = Vec3::from_array(request.bounds.min);
+        let max = Vec3::from_array(request.bounds.max);
+        if !(min.is_finite() && max.is_finite() && min.cmplt(max).all()) {
+            return Err("implicit.bounds must be finite with min below max on every axis".into());
+        }
+        let model = request
+            .transform
+            .map_or(Mat4::IDENTITY, |m| Mat4::from_cols_array(&m));
+        if !(model.is_finite() && model.determinant().abs() > f32::MIN_POSITIVE) {
+            return Err("implicit.transform must be finite and invertible".into());
+        }
+        let max_steps = request.max_steps.unwrap_or(DEFAULT_STEPS);
+        if !(1..=MAX_STEPS).contains(&max_steps) {
+            return Err(format!("implicit.maxSteps must be from 1 to {MAX_STEPS}"));
+        }
+        let step_scale = request.step_scale.unwrap_or(1.0);
+        if !(step_scale > 0.0 && step_scale <= 1.0) {
+            return Err("implicit.stepScale must be above 0 and at most 1".into());
+        }
+        let diagonal = (max - min).length();
+        let hit_distance = request.hit_distance.unwrap_or(diagonal * 1e-4);
+        if !(hit_distance > 0.0 && hit_distance.is_finite()) {
+            return Err("implicit.hitDistance must be a positive finite number".into());
+        }
+        for (name, value) in &request.parameters {
+            if !identifier(name) || name.starts_with("nr_") {
+                return Err(format!(
+                    "implicit.parameters: `{name}` is not a WGSL identifier a source may declare"
+                ));
+            }
+            if !value.is_finite() {
+                return Err(format!("implicit.parameters.{name} must be finite"));
+            }
+        }
+        // The source's own `material` always wins; the option shades a
+        // source that has none.
+        let source_material = declares_function(&tokens, "material");
+        let constant = request.material.unwrap_or_default();
+        if !(constant.color.iter().all(|c| c.is_finite() && *c >= 0.0)
+            && (0.0..=1.0).contains(&constant.roughness)
+            && (0.0..=1.0).contains(&constant.metallic))
+        {
+            return Err("implicit.material: colour must be non-negative, roughness and metallic within 0 to 1".into());
+        }
+        let images = parse_images(request.images, texels)?;
+
+        let mut uniform = [0f32; UNIFORM_FLOATS];
+        uniform[..16].copy_from_slice(&model.to_cols_array());
+        uniform[16..32].copy_from_slice(&model.inverse().to_cols_array());
+        uniform[32..35].copy_from_slice(&min.to_array());
+        uniform[35] = f32::from_bits(max_steps);
+        uniform[36..39].copy_from_slice(&max.to_array());
+        uniform[39] = step_scale;
+        uniform[40..43].copy_from_slice(&constant.color);
+        uniform[43] = constant.roughness;
+        uniform[44] = constant.metallic;
+        uniform[45] = hit_distance;
+        uniform[46] = 2.0 * hit_distance;
+
+        let parameters: Vec<(String, f64)> = request.parameters.into_iter().collect();
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        request.wgsl.hash(&mut hasher);
+        source_material.hash(&mut hasher);
+        for (name, value) in &parameters {
+            name.hash(&mut hasher);
+            value.to_bits().hash(&mut hasher);
+        }
+        let surface = Self {
+            wgsl: request.wgsl,
+            source_material,
+            parameters,
+            uniform,
+            images,
+            pipeline_key: hasher.finish(),
+        };
+
+        // The bounding box, wound counter-clockwise seen from outside.
+        let corner = |index: usize| {
+            [
+                if index & 1 == 0 { min.x } else { max.x },
+                if index & 2 == 0 { min.y } else { max.y },
+                if index & 4 == 0 { min.z } else { max.z },
+            ]
+        };
+        let positions: Vec<f32> = (0..8).flat_map(corner).collect();
+        let normals: Vec<f32> = (0..8)
+            .flat_map(|index| {
+                (Vec3::from_array(corner(index)) - (min + max) * 0.5)
+                    .normalize_or(Vec3::Z)
+                    .to_array()
+            })
+            .collect();
+        #[rustfmt::skip]
+        let indices = vec![
+            0, 2, 1, 1, 2, 3, // -z
+            4, 5, 6, 5, 7, 6, // +z
+            0, 1, 4, 1, 5, 4, // -y
+            2, 6, 3, 3, 6, 7, // +y
+            0, 4, 2, 2, 4, 6, // -x
+            1, 3, 5, 3, 7, 5, // +x
+        ];
+        let mut world_min = Vec3::splat(f32::INFINITY);
+        let mut world_max = Vec3::splat(f32::NEG_INFINITY);
+        for index in 0..8 {
+            let point = model.transform_point3(Vec3::from_array(corner(index)));
+            world_min = world_min.min(point);
+            world_max = world_max.max(point);
+        }
+        Ok(glb::Scene {
+            meshes: vec![MeshAsset {
+                source_index: 0,
+                primitives: vec![Primitive {
+                    source_index: 0,
+                    mode: MODE_TRIANGLES,
+                    positions,
+                    normals,
+                    surface_attributes: Vec::new(),
+                    indices,
+                    material: Material::default(),
+                }],
+                manifold: None,
+            }],
+            instances: vec![MeshInstance {
+                source_node_index: 0,
+                mesh_index: 0,
+                model,
+                normal_matrix: model.inverse().transpose(),
+            }],
+            topology_diagnostics: Vec::new(),
+            texture_pixels: vec![u32::MAX],
+            bounds: Some((world_min.to_array(), world_max.to_array())),
+            implicit: Some(std::sync::Arc::new(surface)),
+        })
+    }
+
+    /// The `nr_Implicit` uniform block of `implicit_head.wgsl`.
+    fn uniform(&self) -> &[f32] {
+        &self.uniform
+    }
+
+    /// The surface's group: its uniform block, its images (a placeholder in
+    /// every unused slot) and their samplers.
+    pub(crate) fn bind_group(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        layout: &wgpu::BindGroupLayout,
+    ) -> wgpu::BindGroup {
+        let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("implicit surface"),
+            contents: bytemuck::cast_slice(self.uniform()),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let texture = |label, dimension, format, size: [u32; 3], texels: &[u8]| {
+            device
+                .create_texture_with_data(
+                    queue,
+                    &wgpu::TextureDescriptor {
+                        label: Some(label),
+                        size: wgpu::Extent3d {
+                            width: size[0],
+                            height: size[1],
+                            depth_or_array_layers: size[2],
+                        },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension,
+                        format,
+                        usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                        view_formats: &[],
+                    },
+                    wgpu::util::TextureDataOrder::LayerMajor,
+                    texels,
+                )
+                .create_view(&wgpu::TextureViewDescriptor::default())
+        };
+        let placeholder = |dimension| {
+            texture(
+                "implicit image placeholder",
+                dimension,
+                wgpu::TextureFormat::Rgba8Unorm,
+                [1; 3],
+                &[0, 0, 0, 0],
+            )
+        };
+        let mut views_2d = Vec::with_capacity(MAX_IMAGES);
+        let mut views_3d = Vec::with_capacity(MAX_IMAGES);
+        let mut samplers = Vec::with_capacity(MAX_IMAGES);
+        for slot in 0..MAX_IMAGES {
+            let image = self.images.get(slot);
+            let (filter, address) = image
+                .map_or((ImageFilter::Linear, ImageAddress::Clamp), |image| {
+                    (image.filter, image.address)
+                });
+            let own = |dimension| {
+                image
+                    .filter(|image| image.dimension == dimension)
+                    .map(|image| {
+                        texture(
+                            "implicit image",
+                            match dimension {
+                                ImageDimension::D2 => wgpu::TextureDimension::D2,
+                                ImageDimension::D3 => wgpu::TextureDimension::D3,
+                            },
+                            image.format.wgpu(),
+                            image.size,
+                            &image.texels,
+                        )
+                    })
+            };
+            views_2d.push(
+                own(ImageDimension::D2).unwrap_or_else(|| placeholder(wgpu::TextureDimension::D2)),
+            );
+            views_3d.push(
+                own(ImageDimension::D3).unwrap_or_else(|| placeholder(wgpu::TextureDimension::D3)),
+            );
+            let filter = match filter {
+                ImageFilter::Nearest => wgpu::FilterMode::Nearest,
+                ImageFilter::Linear => wgpu::FilterMode::Linear,
+            };
+            let address = match address {
+                ImageAddress::Clamp => wgpu::AddressMode::ClampToEdge,
+                ImageAddress::Repeat => wgpu::AddressMode::Repeat,
+                ImageAddress::Mirror => wgpu::AddressMode::MirrorRepeat,
+            };
+            samplers.push(device.create_sampler(&wgpu::SamplerDescriptor {
+                label: Some("implicit image"),
+                address_mode_u: address,
+                address_mode_v: address,
+                address_mode_w: address,
+                mag_filter: filter,
+                min_filter: filter,
+                ..Default::default()
+            }));
+        }
+        let mut entries = vec![wgpu::BindGroupEntry {
+            binding: 0,
+            resource: buffer.as_entire_binding(),
+        }];
+        for (slot, view) in views_2d.iter().chain(&views_3d).enumerate() {
+            entries.push(wgpu::BindGroupEntry {
+                binding: 1 + slot as u32,
+                resource: wgpu::BindingResource::TextureView(view),
+            });
+        }
+        for (slot, sampler) in samplers.iter().enumerate() {
+            entries.push(wgpu::BindGroupEntry {
+                binding: 1 + 2 * MAX_IMAGES as u32 + slot as u32,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            });
+        }
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("implicit surface"),
+            layout,
+            entries: &entries,
+        })
+    }
+}
+
+/// The group layout of `nr_implicit` and the images, and the pipeline layout
+/// that puts it between the mesh path's frame and object groups.
+pub(crate) fn layouts(
+    device: &wgpu::Device,
+    frame: &wgpu::BindGroupLayout,
+    object: &wgpu::BindGroupLayout,
+) -> (wgpu::BindGroupLayout, wgpu::PipelineLayout) {
+    let mut entries = vec![wgpu::BindGroupLayoutEntry {
+        binding: 0,
+        visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    }];
+    for slot in 0..2 * MAX_IMAGES {
+        entries.push(wgpu::BindGroupLayoutEntry {
+            binding: 1 + slot as u32,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: if slot < MAX_IMAGES {
+                    wgpu::TextureViewDimension::D2
+                } else {
+                    wgpu::TextureViewDimension::D3
+                },
+                multisampled: false,
+            },
+            count: None,
+        });
+    }
+    for slot in 0..MAX_IMAGES {
+        entries.push(wgpu::BindGroupLayoutEntry {
+            binding: 1 + 2 * MAX_IMAGES as u32 + slot as u32,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            count: None,
+        });
+    }
+    let group = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("implicit surface"),
+        entries: &entries,
+    });
+    let pipeline = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("implicit surface"),
+        bind_group_layouts: &[Some(frame), Some(&group), Some(object)],
+        immediate_size: 0,
+    });
+    (group, pipeline)
+}
+
+/// The pipelines one implicit surface draws with: its colour into the HDR
+/// surface target, its view depth and normal into the AO targets, and (on the
+/// first view with clipped surfaces) its section cap in the display pass.
+pub(crate) struct ImplicitPipelines {
+    module: wgpu::ShaderModule,
+    constants: Vec<(String, f64)>,
+    pub(crate) surface: wgpu::RenderPipeline,
+    pub(crate) ao_depth: wgpu::RenderPipeline,
+    pub(crate) cap: Option<wgpu::RenderPipeline>,
+}
+
+/// Formats and states of the targets the implicit pipelines draw into.
+pub(crate) struct ImplicitTargets {
+    pub(crate) hdr: wgpu::TextureFormat,
+    pub(crate) depth: wgpu::TextureFormat,
+    pub(crate) ao_normal: wgpu::TextureFormat,
+}
+
+/// The whole shader text of `surface`: the caller's source first, so a
+/// compiler's line and column are the caller's own (WGSL's module-scope
+/// declarations are order-free), then NanoRaster's static parts.
+fn module_source(surface: &ImplicitSurface) -> String {
+    [
+        surface.wgsl.as_str(),
+        "\n",
+        include_str!("implicit_head.wgsl"),
+        include_str!("lighting.wgsl"),
+        if surface.source_material {
+            include_str!("implicit_material_source.wgsl")
+        } else {
+            include_str!("implicit_material_constant.wgsl")
+        },
+        include_str!("implicit_tail.wgsl"),
+    ]
+    .concat()
+}
+
+/// What every pipeline of one surface shares.
+struct Stage<'a> {
+    device: &'a wgpu::Device,
+    layout: &'a wgpu::PipelineLayout,
+    module: &'a wgpu::ShaderModule,
+    constants: &'a [(String, f64)],
+}
+
+fn pipeline(
+    stage: &Stage<'_>,
+    label: &str,
+    entry: &str,
+    targets: &[Option<wgpu::ColorTargetState>],
+    depth: wgpu::DepthStencilState,
+) -> wgpu::RenderPipeline {
+    let Stage {
+        device,
+        layout,
+        module,
+        constants,
+    } = *stage;
+    let constants: Vec<(&str, f64)> = constants
+        .iter()
+        .map(|(name, value)| (name.as_str(), *value))
+        .collect();
+    let position = wgpu::VertexBufferLayout {
+        array_stride: 12,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &wgpu::vertex_attr_array![0 => Float32x3],
+    };
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(label),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module,
+            entry_point: Some("nr_vs_implicit"),
+            compilation_options: wgpu::PipelineCompilationOptions {
+                constants: &constants,
+                ..Default::default()
+            },
+            buffers: &[Some(position)],
+        },
+        fragment: Some(wgpu::FragmentState {
+            module,
+            entry_point: Some(entry),
+            compilation_options: wgpu::PipelineCompilationOptions {
+                constants: &constants,
+                ..Default::default()
+            },
+            targets,
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            // Back faces: the ray is known where it leaves the box, and the
+            // camera may stand inside it.
+            cull_mode: Some(wgpu::Face::Front),
+            ..Default::default()
+        },
+        depth_stencil: Some(depth),
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+impl ImplicitPipelines {
+    /// Compile `surface` between the static shader parts.
+    pub(crate) fn new(
+        device: &wgpu::Device,
+        layout: &wgpu::PipelineLayout,
+        surface: &ImplicitSurface,
+        targets: &ImplicitTargets,
+    ) -> Self {
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("implicit surface"),
+            source: wgpu::ShaderSource::Wgsl(module_source(surface).into()),
+        });
+        let constants = surface.parameters.clone();
+        let depth = wgpu::DepthStencilState {
+            format: targets.depth,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(wgpu::CompareFunction::Less),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        };
+        let stage = Stage {
+            device,
+            layout,
+            module: &module,
+            constants: &constants,
+        };
+        let surface_pipeline = pipeline(
+            &stage,
+            "implicit surface",
+            "nr_fs_implicit",
+            &[Some(wgpu::ColorTargetState {
+                format: targets.hdr,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            depth.clone(),
+        );
+        let ao_depth = pipeline(
+            &stage,
+            "implicit surface AO depth",
+            "nr_fs_implicit_ao_depth",
+            &[
+                Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::R32Float,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                }),
+                Some(wgpu::ColorTargetState {
+                    format: targets.ao_normal,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                }),
+            ],
+            depth,
+        );
+        Self {
+            module,
+            constants,
+            surface: surface_pipeline,
+            ao_depth,
+            cap: None,
+        }
+    }
+
+    /// Compile the cap pipeline once: as the mesh cap, it blends over the
+    /// display transform's HDR target and depth-tests against the surfaces.
+    pub(crate) fn ensure_cap(
+        &mut self,
+        device: &wgpu::Device,
+        layout: &wgpu::PipelineLayout,
+        targets: &ImplicitTargets,
+    ) {
+        if self.cap.is_some() {
+            return;
+        }
+        let stage = Stage {
+            device,
+            layout,
+            module: &self.module,
+            constants: &self.constants,
+        };
+        self.cap = Some(pipeline(
+            &stage,
+            "implicit section cap",
+            "nr_fs_implicit_cap",
+            &[Some(wgpu::ColorTargetState {
+                format: targets.hdr,
+                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            wgpu::DepthStencilState {
+                format: targets.depth,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            },
+        ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn source(implicit: &str) -> Vec<u8> {
+        format!(r#"{{"implicit":{implicit}}}"#).into_bytes()
+    }
+
+    const SPHERE: &str = r#""wgsl":"fn sdf(p: vec3f) -> f32 { return length(p) - 0.5; }","bounds":{"min":[-1,-1,-1],"max":[1,1,1]}"#;
+
+    fn parse(implicit: &str) -> Result<glb::Scene, String> {
+        ImplicitSurface::parse_scene(&source(implicit))
+    }
+
+    #[test]
+    fn a_sphere_becomes_one_box_with_its_bounds() {
+        let scene = parse(&format!("{{{SPHERE}}}")).expect("valid");
+        assert_eq!(scene.meshes[0].primitives[0].indices.len(), 36);
+        assert_eq!(scene.bounds, Some(([-1.0; 3], [1.0; 3])));
+        let surface = scene.implicit.expect("implicit");
+        assert!(!surface.source_material);
+        assert!(surface.images.is_empty());
+    }
+
+    #[test]
+    fn json_and_glb_sources_are_told_apart() {
+        assert!(is_implicit_source(b"  {\"implicit\":{}}"));
+        assert!(!is_implicit_source(b"glTF\x02\0\0\0"));
+    }
+
+    #[test]
+    fn comments_hide_declarations_and_attributes() {
+        let tokens = tokens("// fn sdf\n/* fn material /* @vertex */ */ fn other() {}");
+        assert!(!declares_function(&tokens, "sdf"));
+        assert!(!declares_function(&tokens, "material"));
+        assert!(reserved_attribute(&tokens).is_none());
+        assert!(declares_function(&tokens, "other"));
+    }
+
+    #[test]
+    fn entry_points_bindings_and_reserved_names_are_refused() {
+        for (wgsl, expected) in [
+            (
+                "@fragment fn f() {} fn sdf(p: vec3f) -> f32 { return 0.0; }",
+                "@fragment",
+            ),
+            (
+                "@ vertex fn f() {} fn sdf(p: vec3f) -> f32 { return 0.0; }",
+                "@vertex",
+            ),
+            (
+                "@group(0) @binding(0) var<uniform> u: f32; fn sdf(p: vec3f) -> f32 { return u; }",
+                "@group",
+            ),
+            (
+                "const nr_x = 1.0; fn sdf(p: vec3f) -> f32 { return nr_x; }",
+                "nr_x",
+            ),
+            (
+                "fn nr_sdf() {} fn sdf(p: vec3f) -> f32 { return 0.0; }",
+                "nr_sdf",
+            ),
+        ] {
+            let error = parse(&format!(
+                r#"{{"wgsl":{},"bounds":{{"min":[-1,-1,-1],"max":[1,1,1]}}}}"#,
+                serde_json::to_string(wgsl).unwrap()
+            ))
+            .expect_err(wgsl);
+            assert!(error.contains(expected), "{error}");
+        }
+        // Reading NanoRaster's names is how a source reaches its images.
+        assert!(parse(&format!(
+            r#"{{"wgsl":{},"bounds":{{"min":[-1,-1,-1],"max":[1,1,1]}}}}"#,
+            serde_json::to_string(
+                "fn sdf(p: vec3f) -> f32 { return textureSampleLevel(nr_image_3d_0, nr_image_sampler_0, p, 0.0).r; }"
+            )
+            .unwrap()
+        ))
+        .is_ok());
+    }
+
+    #[test]
+    fn the_source_material_wins_over_the_option() {
+        let wgsl = "fn sdf(p: vec3f) -> f32 { return length(p) - 0.5; } struct M { color: vec3f, roughness: f32, metallic: f32 } fn material(p: vec3f) -> M { return M(vec3f(1.0), 0.5, 0.0); }";
+        let scene = parse(&format!(
+            r#"{{"wgsl":{},"bounds":{{"min":[-1,-1,-1],"max":[1,1,1]}},"material":{{"color":[0,1,0]}}}}"#,
+            serde_json::to_string(wgsl).unwrap()
+        ))
+        .expect("valid");
+        assert!(scene.implicit.expect("implicit").source_material);
+    }
+
+    #[test]
+    fn options_out_of_range_are_refused() {
+        for (extra, expected) in [
+            (r#","maxSteps":0"#, "maxSteps"),
+            (r#","maxSteps":1025"#, "maxSteps"),
+            (r#","stepScale":0"#, "stepScale"),
+            (r#","hitDistance":-1"#, "hitDistance"),
+            (
+                r#","transform":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1]"#,
+                "transform",
+            ),
+            (r#","parameters":{"nr_a":1}"#, "parameters"),
+            (r#","parameters":{"1a":1}"#, "parameters"),
+            (r#","material":{"roughness":2}"#, "material"),
+            (r#","sources":[]"#, "unknown field"),
+        ] {
+            let error = parse(&format!("{{{SPHERE}{extra}}}")).expect_err(extra);
+            assert!(error.contains(expected), "{extra}: {error}");
+        }
+        let error = parse(r#"{"wgsl":"fn s() {}","bounds":{"min":[0,0,0],"max":[1,1,1]}}"#)
+            .expect_err("no sdf");
+        assert!(error.contains("fn sdf"));
+        let error = parse(r#"{"wgsl":"fn sdf(p: vec3f) -> f32 { return 0.0; }","bounds":{"min":[1,0,0],"max":[1,1,1]}}"#)
+            .expect_err("flat bounds");
+        assert!(error.contains("bounds"));
+    }
+
+    fn with_images(images: &str, texels: &[u8]) -> Result<glb::Scene, String> {
+        let mut bytes = source(&format!("{{{SPHERE},\"images\":{images}}}"));
+        bytes.push(0);
+        bytes.extend_from_slice(texels);
+        ImplicitSurface::parse_scene(&bytes)
+    }
+
+    #[test]
+    fn images_take_their_texels_in_order() {
+        let scene = with_images(
+            r#"[{"dimension":"2d","format":"rgba8unorm","size":[2,1],"filter":"nearest","address":"repeat"},
+                {"dimension":"3d","format":"r16float","size":[1,1,2]}]"#,
+            &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+        )
+        .expect("valid");
+        let surface = scene.implicit.expect("implicit");
+        assert_eq!(surface.images.len(), 2);
+        assert_eq!(surface.images[0].texels, [1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(surface.images[0].filter, ImageFilter::Nearest);
+        assert_eq!(surface.images[0].address, ImageAddress::Repeat);
+        assert_eq!(surface.images[1].size, [1, 1, 2]);
+        assert_eq!(surface.images[1].texels, [9, 10, 11, 12]);
+        assert_eq!(surface.images[1].filter, ImageFilter::Linear);
+        assert_eq!(surface.images[1].address, ImageAddress::Clamp);
+    }
+
+    #[test]
+    fn images_out_of_range_are_refused() {
+        let one = r#"{"dimension":"2d","format":"r8unorm","size":[1,1]}"#;
+        for (images, texels, expected) in [
+            (
+                format!("[{one},{one},{one},{one},{one}]"),
+                vec![0; 5],
+                "at most 4",
+            ),
+            (
+                r#"[{"dimension":"2d","format":"r8unorm","size":[1,1,1]}]"#.into(),
+                vec![0],
+                "size",
+            ),
+            (
+                r#"[{"dimension":"3d","format":"r8unorm","size":[257,1,1]}]"#.into(),
+                vec![0; 257],
+                "size",
+            ),
+            (
+                r#"[{"dimension":"2d","format":"r8unorm","size":[0,1]}]"#.into(),
+                vec![],
+                "size",
+            ),
+            (format!("[{one}]"), vec![], "texels must hold 1 bytes"),
+            (format!("[{one}]"), vec![0, 0], "left over"),
+            (
+                r#"[{"dimension":"2d","format":"rgba32float","size":[1,1]}]"#.into(),
+                vec![0; 16],
+                "unknown variant",
+            ),
+        ] {
+            let error = with_images(&images, &texels).expect_err(&images);
+            assert!(error.contains(expected), "{images}: {error}");
+        }
+    }
+
+    #[test]
+    fn the_module_is_the_static_parts_around_the_source() {
+        let scene = parse(&format!("{{{SPHERE}}}")).expect("valid");
+        let text = module_source(&scene.implicit.expect("implicit"));
+        assert!(text.contains("fn sdf(p: vec3f) -> f32 { return length(p) - 0.5; }"));
+        assert!(text.starts_with("fn sdf(p: vec3f) -> f32 { return length(p) - 0.5; }\n"));
+        assert!(text.contains(include_str!("lighting.wgsl")));
+    }
+}

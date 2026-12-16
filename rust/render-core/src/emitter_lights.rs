@@ -225,6 +225,7 @@ mod tests {
             topology_diagnostics: Vec::new(),
             texture_pixels: Vec::new(),
             bounds: None,
+            implicit: None,
         }
     }
 

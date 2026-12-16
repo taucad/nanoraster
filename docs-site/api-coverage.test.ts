@@ -354,8 +354,10 @@ describe('static agent documentation', () => {
     // `RenderColor`, the gradient and gradient-stop tables and one bound bring it to 1,129,381 to
     // 1,135,847 on CI;
     // the `ground` option and its ground, shadow, contact, light, occlusion and pool tables bring it
-    // to 1,226,891 locally.
-    expect(statSync(apiHtml).size).toBeLessThan(1_240_000);
+    // to 1,226,891 locally;
+    // the implicit-surface source, surface, image and image-format sections, the `shader` code
+    // row and two constants bring it to 1,293,305 locally.
+    expect(statSync(apiHtml).size).toBeLessThan(1_300_000);
 
     const optionsHtml = readFileSync(apiHtml, 'utf8');
     expect(optionsHtml).toContain('aria-label="RenderImageOptions properties"');

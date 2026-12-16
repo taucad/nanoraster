@@ -1,6 +1,6 @@
 // Analytic environment prefilter: Three.js r184 PMREMGenerator's GGX VNDF
 // convolution (MIT; see NOTICE), ported to WGSL. Appended to lighting.wgsl,
-// whose `cube_uv` reads the previous level through `studio_map`.
+// whose `nr_cube_uv` reads the previous level through `nr_studio_map`.
 
 // One card of an analytic environment, resolved on the CPU exactly as the
 // Tau viewer's `resolveViewerEnvironmentCards` does: centre and radiance,
@@ -19,7 +19,7 @@ struct Level {
     origin: vec2<f32>, // texel origin of the block
     size: f32, // face tile size in texels, borders included
     roughness: f32, // incremental GGX roughness of this step
-    mip: f32, // previous level in `cube_uv`'s numbering
+    mip: f32, // previous level in `nr_cube_uv`'s numbering
     samples: u32,
     card_count: u32,
     // Non-zero for the first step, which evaluates the environment itself in
@@ -87,7 +87,7 @@ fn analytic_radiance(direction: vec3<f32>) -> f32 {
 }
 
 fn source_radiance(direction: vec3<f32>) -> f32 {
-    return cube_uv(direction, level.mip);
+    return nr_cube_uv(direction, level.mip);
 }
 
 fn radical_inverse(index: u32) -> f32 {
