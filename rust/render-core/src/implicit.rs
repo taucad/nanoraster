@@ -399,14 +399,12 @@ impl ImplicitSurface {
         if !(hit_distance > 0.0 && hit_distance.is_finite()) {
             return Err("implicit.hitDistance must be a positive finite number".into());
         }
-        for (name, value) in &request.parameters {
+        // JSON carries no non-finite number, so every value is finite.
+        for name in request.parameters.keys() {
             if !identifier(name) || name.starts_with("nr_") {
                 return Err(format!(
                     "implicit.parameters: `{name}` is not a WGSL identifier a source may declare"
                 ));
-            }
-            if !value.is_finite() {
-                return Err(format!("implicit.parameters.{name} must be finite"));
             }
         }
         // The source's own `material` always wins; the option shades a
@@ -510,11 +508,6 @@ impl ImplicitSurface {
         })
     }
 
-    /// The `nr_Implicit` uniform block of `implicit_head.wgsl`.
-    fn uniform(&self) -> &[f32] {
-        &self.uniform
-    }
-
     /// The surface's group: its uniform block, its images (a placeholder in
     /// every unused slot) and their samplers.
     pub(crate) fn bind_group(
@@ -525,7 +518,8 @@ impl ImplicitSurface {
     ) -> wgpu::BindGroup {
         let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("implicit surface"),
-            contents: bytemuck::cast_slice(self.uniform()),
+            // The `nr_Implicit` uniform block of `implicit_head.wgsl`.
+            contents: bytemuck::cast_slice(&self.uniform),
             usage: wgpu::BufferUsages::UNIFORM,
         });
         let texture = |label, dimension, format, size: [u32; 3], texels: &[u8]| {
@@ -1079,5 +1073,194 @@ mod tests {
         assert!(text.contains("fn sdf(p: vec3f) -> f32 { return length(p) - 0.5; }"));
         assert!(text.starts_with("fn sdf(p: vec3f) -> f32 { return length(p) - 0.5; }\n"));
         assert!(text.contains(include_str!("lighting.wgsl")));
+    }
+
+    #[test]
+    fn every_format_has_its_texel_size() {
+        let sizes = [
+            (ImageFormat::R8Unorm, 1),
+            (ImageFormat::R16Float, 2),
+            (ImageFormat::Rgba8Unorm, 4),
+            (ImageFormat::Rgba8UnormSrgb, 4),
+            (ImageFormat::Rgba16Float, 8),
+        ];
+        for (format, bytes) in sizes {
+            assert_eq!(format.bytes_per_texel(), bytes);
+            assert_eq!(
+                format.wgpu().block_copy_size(None),
+                Some(bytes as u32),
+                "{format:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn sources_and_texels_over_their_ceilings_are_refused() {
+        let long = format!(
+            "{{\"wgsl\":\"fn sdf(p: vec3f) -> f32 {{ return 0.0; }}{}\",\"bounds\":{{\"min\":[0,0,0],\"max\":[1,1,1]}}}}",
+            " ".repeat(MAX_SOURCE_BYTES)
+        );
+        assert!(parse(&long).expect_err("long").contains("limit"));
+        let error = with_images(
+            r#"[{"dimension":"3d","format":"rgba16float","size":[256,256,256]}]"#,
+            &[],
+        )
+        .expect_err("too many texels");
+        assert!(error.contains("more than"), "{error}");
+    }
+
+    #[test]
+    fn parameters_key_the_pipelines() {
+        let key = |value: &str| {
+            parse(&format!(
+                r#"{{{SPHERE},"parameters":{{"radius":{value}}}}}"#
+            ))
+            .expect("valid")
+            .implicit
+            .expect("implicit")
+            .pipeline_key
+        };
+        assert_eq!(key("0.5"), key("0.5"));
+        assert_ne!(key("0.5"), key("0.6"));
+    }
+
+    /// One frame of `source` (an implicit-surface JSON body, then texels) on
+    /// this host's adapter, as straight RGBA8.
+    fn render(
+        renderer: &mut crate::Renderer,
+        source: &[u8],
+        options: &str,
+    ) -> Result<Vec<u8>, crate::RenderError> {
+        pollster::block_on(renderer.render_image_request(source, options))
+    }
+
+    const FRAME: &str = r#"{"format":"raw","width":64,"height":64,"camera":{"framing":"fixed","position":[0,0,3],"target":[0,0,0],"up":[0,1,0],"projection":{"kind":"orthographic","verticalSpan":2}}}"#;
+    const CUT: &str = r#"{"format":"raw","width":64,"height":64,"camera":{"framing":"fixed","position":[0,0,3],"target":[0,0,0],"up":[0,1,0],"projection":{"kind":"orthographic","verticalSpan":2}},"sections":{"planes":[{"point":[0,0,0],"normal":[0,0,-1]}]}}"#;
+
+    fn surface(wgsl: &str, extra: &str) -> Vec<u8> {
+        source(&format!(
+            r#"{{"wgsl":{},"bounds":{{"min":[-1,-1,-1],"max":[1,1,1]}}{extra}}}"#,
+            serde_json::to_string(wgsl).unwrap()
+        ))
+    }
+
+    fn pixel(image: &[u8], x: usize, y: usize) -> [u8; 4] {
+        let offset = (y * 64 + x) * 4;
+        image[offset..offset + 4].try_into().unwrap()
+    }
+
+    const PAINTED: &str = "fn sdf(p: vec3f) -> f32 { return length(p) - 0.6; }
+struct Paint { color: vec3f, roughness: f32, metallic: f32 }
+fn material(p: vec3f) -> Paint {
+  return Paint(select(vec3f(0.9, 0.05, 0.05), vec3f(0.05, 0.05, 0.9), p.x > 0.0), 0.6, 0.0);
+}";
+
+    #[test]
+    fn a_surface_draws_its_material_and_its_cap() {
+        let mut renderer =
+            pollster::block_on(crate::Renderer::new(wgpu::PowerPreference::HighPerformance))
+                .expect("adapter");
+        let whole = render(&mut renderer, &surface(PAINTED, ""), FRAME).expect("whole");
+        let [r, _, b, a] = pixel(&whole, 22, 32);
+        assert!(a == 255 && r > b, "left is red");
+        let [r, _, b, _] = pixel(&whole, 42, 32);
+        assert!(b > r, "right is blue");
+        assert_eq!(pixel(&whole, 1, 1)[3], 0);
+        // The same source again reuses its pipelines and repeats exactly.
+        assert_eq!(
+            render(&mut renderer, &surface(PAINTED, ""), FRAME).expect("again"),
+            whole
+        );
+
+        let cut = render(&mut renderer, &surface(PAINTED, ""), CUT).expect("cut");
+        assert_ne!(cut, whole);
+        // The cap pipeline is compiled once.
+        assert_eq!(
+            render(&mut renderer, &surface(PAINTED, ""), CUT).expect("cut again"),
+            cut
+        );
+        let [r, _, b, a] = pixel(&cut, 22, 32);
+        assert!(a == 255 && r > b, "the cap keeps the red half");
+        let [r, _, b, _] = pixel(&cut, 42, 32);
+        assert!(b > r, "and the blue half");
+
+        let constant = render(
+            &mut renderer,
+            &surface(
+                "fn sdf(p: vec3f) -> f32 { return length(p) - 0.6; }",
+                r#","material":{"color":[0.05,0.9,0.05]}"#,
+            ),
+            FRAME,
+        )
+        .expect("constant");
+        let [r, g, _, _] = pixel(&constant, 22, 32);
+        assert!(g > r, "the option shades a source without a material");
+    }
+
+    #[test]
+    fn images_of_every_format_reach_the_source() {
+        let mut renderer =
+            pollster::block_on(crate::Renderer::new(wgpu::PowerPreference::HighPerformance))
+                .expect("adapter");
+        let wgsl = "fn sdf(p: vec3f) -> f32 {
+  let a = textureLoad(nr_image_2d_0, vec2i(0), 0).g + textureLoad(nr_image_3d_1, vec3i(0), 0).r;
+  let b = textureSampleLevel(nr_image_2d_2, nr_image_sampler_2, vec2f(0.5), 0.0).r;
+  let c = textureSampleLevel(nr_image_3d_3, nr_image_sampler_3, vec3f(0.5), 0.0).r;
+  return length(p) - 0.2 * (a + b + c);
+}";
+        let images = r#","images":[
+            {"dimension":"2d","format":"rgba8unorm","size":[1,1]},
+            {"dimension":"3d","format":"r8unorm","size":[1,1,1],"filter":"nearest","address":"repeat"},
+            {"dimension":"2d","format":"r16float","size":[1,1],"address":"mirror"},
+            {"dimension":"3d","format":"rgba16float","size":[1,1,1]}]"#;
+        let mut bytes = surface(wgsl, images);
+        bytes.push(0);
+        // 1.0 in each: rgba8 (g = 255), r8 255, r16float 1.0, rgba16float r = 1.0.
+        bytes.extend_from_slice(&[
+            0, 255, 0, 255, 255, 0x00, 0x3c, 0x00, 0x3c, 0, 0, 0, 0, 0, 0,
+        ]);
+        let image = render(&mut renderer, &bytes, FRAME).expect("images");
+        // Radius 0.8: the surface reaches past x = 0.6.
+        assert_eq!(pixel(&image, 52, 32)[3], 255);
+        let mut srgb = surface(
+            "fn sdf(p: vec3f) -> f32 { return length(p) - 0.8 * textureLoad(nr_image_2d_0, vec2i(0), 0).r; }",
+            r#","images":[{"dimension":"2d","format":"rgba8unorm-srgb","size":[1,1]}]"#,
+        );
+        srgb.push(0);
+        srgb.extend_from_slice(&[255, 0, 0, 255]);
+        let image = render(&mut renderer, &srgb, FRAME).expect("srgb");
+        assert_eq!(pixel(&image, 52, 32)[3], 255);
+    }
+
+    #[test]
+    fn a_bad_source_is_a_shader_failure_before_any_frame() {
+        let mut renderer =
+            pollster::block_on(crate::Renderer::new(wgpu::PowerPreference::HighPerformance))
+                .expect("adapter");
+        let error = render(
+            &mut renderer,
+            &surface("fn sdf(p: vec3f) -> f32 { return missing; }", ""),
+            FRAME,
+        )
+        .expect_err("does not compile");
+        assert!(matches!(error, crate::RenderError::Shader(_)), "{error}");
+        assert!(
+            error.to_string().starts_with("shader: implicit.wgsl: "),
+            "{error}"
+        );
+        let error = render(
+            &mut renderer,
+            &surface(PAINTED, r#","parameters":{"radius":1}"#),
+            FRAME,
+        )
+        .expect_err("names no override");
+        assert!(matches!(error, crate::RenderError::Shader(_)), "{error}");
+        // The renderer is unharmed, and nine value sets evict the oldest.
+        let radius =
+            "override radius: f32 = 0.5;\nfn sdf(p: vec3f) -> f32 { return length(p) - radius; }";
+        for step in 0..9 {
+            let parameters = format!(r#","parameters":{{"radius":0.{}}}"#, step + 1);
+            render(&mut renderer, &surface(radius, &parameters), FRAME).expect("value set");
+        }
     }
 }

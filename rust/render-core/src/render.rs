@@ -2861,15 +2861,13 @@ impl Renderer {
         &mut self,
         surface: &crate::implicit::ImplicitSurface,
         cap: bool,
-    ) -> Result<usize, RenderError> {
+    ) -> usize {
         let state = &mut self.state;
         let index = state
             .implicit_pipelines
             .iter()
             .position(|(key, _)| *key == surface.pipeline_key)
-            .ok_or_else(|| {
-                RenderError::Gpu("implicit surface pipelines were not prepared".into())
-            })?;
+            .expect("run_plan prepares an implicit surface's pipelines before its views");
         if cap {
             state.implicit_pipelines[index].1.ensure_cap(
                 &state.device,
@@ -2877,7 +2875,7 @@ impl Renderer {
                 &IMPLICIT_TARGETS,
             );
         }
-        Ok(index)
+        index
     }
 
     fn ensure_ao_pipelines(&mut self, texture_mask: u32) {
@@ -3286,8 +3284,7 @@ impl Renderer {
         let implicit_index = scene
             .implicit
             .as_deref()
-            .map(|surface| self.implicit_pipelines_for(surface, clips_surfaces))
-            .transpose()?;
+            .map(|surface| self.implicit_pipelines_for(surface, clips_surfaces));
         self.state.select_environment(&options.lighting);
         let output_flags =
             crate::scene_output::OutputFlags::of(options, emission.glow, ground_uniform.is_some());

@@ -356,8 +356,8 @@ describe('static agent documentation', () => {
     // the `ground` option and its ground, shadow, contact, light, occlusion and pool tables bring it
     // to 1,226,891 locally;
     // the implicit-surface source, surface, image and image-format sections, the `shader` code
-    // row and two constants bring it to 1,293,305 locally.
-    expect(statSync(apiHtml).size).toBeLessThan(1_300_000);
+    // row and two constants bring it to 1,293,305 locally, 1,300,725 on CI.
+    expect(statSync(apiHtml).size).toBeLessThan(1_310_000);
 
     const optionsHtml = readFileSync(apiHtml, 'utf8');
     expect(optionsHtml).toContain('aria-label="RenderImageOptions properties"');

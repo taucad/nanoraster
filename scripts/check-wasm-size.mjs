@@ -333,14 +333,14 @@ const sizes = {
 // Admit exactly the measured growth (raw and brotli-11); gzip-9 shrank and
 // keeps its ceiling. Headroom and compressor allowances are unchanged.
 // Implicit-surface input (Rust 1.99.1, Node 22.23.5, 2026-12-16): same-host
-// main 5b180ae 2,587,814 / 1,154,027 / 938,696 -> 2,654,592 / 1,179,560 /
-// 956,741 (+66,778 / +25,533 / +18,045). The bytes are the implicit request
+// main 5b180ae 2,587,814 / 1,154,027 / 938,696 -> 2,654,680 / 1,179,526 /
+// 956,252 (+66,866 / +25,499 / +17,556). The bytes are the implicit request
 // types and validation, the WGSL token scan, the image upload and placeholder
 // group, the error-scoped pipeline preparation, the cap pipeline, and the
 // static implicit shader text (which now shares `lighting.wgsl`). Admit
 // exactly the measured deltas; headroom and compressor allowances are
 // unchanged.
-const ceilings = { raw: 2_655_878, gzip9: 1_174_616, brotli11: 953_685 };
+const ceilings = { raw: 2_655_966, gzip9: 1_174_582, brotli11: 953_196 };
 
 // `raw` is the artifact and is measured exactly on each build; the ceiling
 // covers the measured host variation without a percentage allowance.

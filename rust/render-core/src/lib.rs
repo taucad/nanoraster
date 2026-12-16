@@ -1888,6 +1888,7 @@ mod tests {
             RenderError::Gpu("x".into()),
             RenderError::Encode("x".into()),
             RenderError::DriverUnsupported("x".into()),
+            RenderError::Shader("x".into()),
         ];
         for error in cases {
             assert!(
