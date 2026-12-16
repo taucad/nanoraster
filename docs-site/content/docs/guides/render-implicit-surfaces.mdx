@@ -1,0 +1,72 @@
+---
+title: Render implicit surfaces
+description: Draw a signed-distance function written in WGSL, with per-point material, images and section caps.
+---
+
+An implicit surface is a render source beside GLB bytes. Its WGSL defines the
+signed distance to the surface; nanoraster sphere-traces it inside `bounds`
+and lights, occludes, tone-maps and encodes it as it does a mesh, with the
+same lighting text.
+
+## Define the distance and the material
+
+```typescript
+import { renderImage } from 'nanoraster';
+
+const wgsl = /* wgsl */ `
+override radius: f32 = 0.5;
+fn sdf(p: vec3f) -> f32 { return length(p) - radius; }
+struct Paint { color: vec3f, roughness: f32, metallic: f32 }
+fn material(p: vec3f) -> Paint {
+  return Paint(select(vec3f(0.8, 0.1, 0.1), vec3f(0.9, 0.7, 0.3), p.y > 0.0), 0.4, f32(p.y > 0.0));
+}`;
+
+const image = await renderImage(
+  { implicit: { wgsl, bounds: { min: [-1, -1, -1], max: [1, 1, 1] }, parameters: { radius: 0.6 } } },
+  { format: 'webp' },
+);
+```
+
+`sdf` is negative inside, in the surface's own units, and `transform` places
+that space in the scene. `material` colours every point, with its own
+roughness and metallic; it always wins over the `material` option, which only
+shades a source without one. The source declares no entry point, binding or
+`nr_` name, and is compiled unmodified ahead of nanoraster's own text, so a
+compiler's line and column are the source's own.
+
+Lower `stepScale` for a function that overestimates distance. A pixel marches
+for colour, ambient occlusion and any section cap, each march up to `maxSteps`
+evaluations plus four for a hit's normal, so a heavy function on a software
+adapter can take seconds per view.
+
+## Read images
+
+```typescript
+const surface = {
+  wgsl: `fn sdf(p: vec3f) -> f32 {
+  return length(p) - 0.5 - 0.1 * textureSampleLevel(nr_image_3d_0, nr_image_sampler_0, p * 0.5 + 0.5, 0.0).r;
+}`,
+  bounds: { min: [-1, -1, -1], max: [1, 1, 1] },
+  images: [{ dimension: '3d', format: 'r8unorm', size: [64, 64, 64], texels: noise, address: 'repeat' }],
+} as const;
+```
+
+Image `i` is `nr_image_2d_<i>` or `nr_image_3d_<i>`, sampled with
+`nr_image_sampler_<i>`. Use `textureSampleLevel` or `textureLoad`: the march
+is a loop, where `textureSample` is not allowed. A time or phase is one more
+`override` parameter.
+
+## Cut it open
+
+`sections` cut an implicit surface as they cut a mesh. Each plane that opens
+the solid draws a striped cap in the material's colour at the cut, so a
+multi-coloured part keeps its colours on the cap.
+
+## Handle a bad source
+
+The source is compiled before any frame: by naga in the native addon and by
+the browser's own compiler, inside an error scope, in the wasm build. A
+source that does not compile, or a parameter that names no `override`,
+rejects with code `shader` and leaves the renderer ready for the next call.
+Nothing in the process can stop a function that never returns, so run
+untrusted sources in a process you can end.

@@ -210,7 +210,7 @@ fn fs_mesh(in: MeshOut, @builtin(front_facing) front_facing: bool) -> MeshTarget
     let f0 = mix(dielectric_f0, base.rgb, metal);
     let f90 = vec3<f32>(mix(spec_weight, 1.0, metal));
     let diffuse = base.rgb * (1.0 - metal);
-    let fab_v = dfg(rough, nv);
+    let fab_v = nr_dfg(rough, nv);
     var diffuse_light = diffuse * frame.ambient * sheen_energy;
     var specular_light = vec3<f32>(0.0);
     var sheen_light = vec3<f32>(0.0);
@@ -226,19 +226,19 @@ fn fs_mesh(in: MeshOut, @builtin(front_facing) front_facing: bool) -> MeshTarget
             dielectric = mix(dielectric, film_fresnel(prim.iridescence.y, nv, film_thickness, dielectric), iridescence);
             metallic = mix(metallic, film_fresnel(prim.iridescence.y, nv, film_thickness, metallic), iridescence);
         }
-        let single_d = environment_brdf(dielectric, f90, fab_v);
-        let single_m = environment_brdf(metallic, f90, fab_v);
-        let multi_d = multi_scatter(dielectric, single_d, fab_v);
-        let multi_m = multi_scatter(metallic, single_m, fab_v);
-        let irradiance = room_radiance(n, 1.0) * frame.environment;
-        specular_light += (environment_radiance(v, reflection_n, rough) * frame.environment * mix(single_d, single_m, metal)
+        let single_d = nr_environment_brdf(dielectric, f90, fab_v);
+        let single_m = nr_environment_brdf(metallic, f90, fab_v);
+        let multi_d = nr_multi_scatter(dielectric, single_d, fab_v);
+        let multi_m = nr_multi_scatter(metallic, single_m, fab_v);
+        let irradiance = nr_room_radiance(n, 1.0) * frame.environment;
+        specular_light += (nr_environment_radiance(v, reflection_n, rough) * frame.environment * mix(single_d, single_m, metal)
             + irradiance * mix(multi_d, multi_m, metal)) * sheen_energy;
         diffuse_light += diffuse * irradiance * (1.0 - single_d - multi_d) * sheen_energy;
         sheen_light += irradiance * sheen * sheen_albedo(nv, sheen_rough);
         // Without clearcoat `coat` is 0, so its light adds nothing: skip it.
         if (CLEARCOAT) {
-            coat_light += environment_radiance(v, coat_n, coat_rough) * frame.environment
-                * environment_brdf(vec3<f32>(0.04), vec3<f32>(1.0), dfg(coat_rough, dot(coat_n, v)));
+            coat_light += nr_environment_radiance(v, coat_n, coat_rough) * frame.environment
+                * nr_environment_brdf(vec3<f32>(0.04), vec3<f32>(1.0), nr_dfg(coat_rough, dot(coat_n, v)));
         }
     }
     diffuse_light *= ao;
@@ -274,7 +274,7 @@ fn fs_mesh(in: MeshOut, @builtin(front_facing) front_facing: bool) -> MeshTarget
         let energy = min(sheen_energy, 1.0 - sheen_weight * sheen_albedo(nl, sheen_rough));
         diffuse_light += diffuse / PI * lit * nl * energy;
         specular_light += (f * anisotropic_ggx(n, t, b, v, l, alpha, aniso)
-            + direct_multi_scatter(f0, f90, fab_v, dfg(rough, nl))) * lit * nl * energy;
+            + nr_direct_multi_scatter(f0, f90, fab_v, nr_dfg(rough, nl))) * lit * nl * energy;
         sheen_light += sheen * sheen_brdf(n, v, l, sheen_rough) * radiance * nl;
         if (CLEARCOAT) {
             let cnl = max(dot(coat_n, l), 0.0);
@@ -293,7 +293,7 @@ fn fs_mesh(in: MeshOut, @builtin(front_facing) front_facing: bool) -> MeshTarget
             let blue = transmission_sample(in, n, transmission_v, ior + spread, thickness, rough);
             transmitted = vec4<f32>(red.r, transmitted.g, blue.b, (red.a + transmitted.a + blue.a) / 3.0);
         }
-        let fresnel = environment_brdf(f0, f90, dfg(rough, dot(n, transmission_v)));
+        let fresnel = nr_environment_brdf(f0, f90, nr_dfg(rough, dot(n, transmission_v)));
         diffuse_light = mix(diffuse_light, transmitted.rgb * diffuse * (1.0 - fresnel), transmission);
         base.a *= mix(1.0, 1.0 - (1.0 - transmitted.a) * (diffuse.r + diffuse.g + diffuse.b) / 3.0, transmission);
     }
@@ -390,7 +390,7 @@ fn fs_screen_emission(in: ScreenOut) -> @location(0) vec4<f32> {
 }
 
 fn display_surface(color: vec4<f32>, visibility: f32) -> vec4<f32> {
-    let display = tone_map(color.rgb / max(color.a, 0.000001), frame.exposure,
+    let display = nr_tone_map(color.rgb / max(color.a, 0.000001), frame.exposure,
         bitcast<u32>(frame.display.y)) * visibility;
     // Premultiplied linear over a transparent clear, as the viewer composes
     // its surfaces: FXAA, then edges, then `fs_output` add the background.
@@ -502,7 +502,7 @@ fn fs_output(in: ScreenOut) -> @location(0) vec4<f32> {
 fn fs_output_glow(in: ScreenOut) -> @location(0) vec4<f32> {
     let frame_color = over_background(in);
     // Without a tone map the glow can exceed 1; a screen blend takes at most 1.
-    let glow = saturate(tone_map(textureSampleLevel(glow_scene, scene_sampler, in.uv, 0.0).rgb,
+    let glow = saturate(nr_tone_map(textureSampleLevel(glow_scene, scene_sampler, in.uv, 0.0).rgb,
         frame.exposure, bitcast<u32>(frame.display.y)));
     let coverage = max(glow.r, max(glow.g, glow.b));
     return vec4<f32>(frame_color.rgb * (1.0 - glow) + glow, frame_color.a + coverage * (1.0 - frame_color.a));

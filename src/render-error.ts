@@ -1,7 +1,7 @@
 /**
  * Failure taxonomy for the image transcoder. The Rust core prefixes every
  * error message with a stable tag (`adapter-unavailable:`,
- * `driver-unsupported:`, `gpu:`, `parse:`, `encode:`); both the wasm and napi
+ * `driver-unsupported:`, `gpu:`, `parse:`, `encode:`, `shader:`); both the wasm and napi
  * bindings surface it verbatim as a JS error. {@link RenderError.from} parses that tag back into a typed `code` so
  * the transcoder can turn it into a structured issue and the browser worker /
  * CLI can decide whether to keep the last image (GPU faults) or report a
@@ -12,7 +12,7 @@
  * Stable failure codes surfaced to callers.
  *
  * - `adapter-unavailable` — no GPU adapter (WebGPU unsupported, headless Linux
- *   without Mesa, multi-GPU laptop returning null). Keep-last-image case.
+ *   without Mesa). Keep-last-image case.
  * - `device-lost` — the GPU device dropped mid-render (Safari 26 bug, driver
  *   reset). Keep-last-image case; retries on the next geometry settle.
  * - `driver-unsupported` — the host's driver faults mid-render on this
@@ -20,7 +20,8 @@
  *   mesa 23 on). Deterministic: no retry or keep-last-image.
  * - `gpu` — any other GPU/driver fault during the render pass.
  * - `parse` — malformed GLB or out-of-range options.
- * - `encode` — encoder failure (e.g. JPEG requested for a translucent render).
+ * - `encode` — encoder failure (JPEG for a translucent render).
+ * - `shader` — implicit-surface WGSL did not compile.
  * - `unknown` — an error that carried no recognizable tag.
  *
  * @public
@@ -32,6 +33,7 @@ export type RenderFailureCode =
   | 'gpu'
   | 'parse'
   | 'encode'
+  | 'shader'
   | 'unknown';
 
 /** GPU-fault codes are transient: keep the last image and retry later. */
@@ -121,6 +123,9 @@ function classify(message: string): RenderFailureCode {
   }
   if (normalized.startsWith('encode:')) {
     return 'encode';
+  }
+  if (normalized.startsWith('shader:')) {
+    return 'shader';
   }
   return 'unknown';
 }

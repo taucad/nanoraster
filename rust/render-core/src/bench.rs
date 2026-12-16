@@ -126,6 +126,7 @@ fn surface_scene(positions: Vec<f32>, indices: Vec<u32>) -> crate::glb::Scene {
         topology_diagnostics: Vec::new(),
         texture_pixels: vec![u32::MAX],
         bounds: None,
+        implicit: None,
     }
 }
 
@@ -244,6 +245,7 @@ pub fn codec_conformance() -> Result<serde_json::Value, RenderError> {
         topology_diagnostics: Vec::new(),
         texture_pixels: vec![u32::MAX],
         bounds: None,
+        implicit: None,
     };
     let mut report = serde_json::json!({
         "width": width,

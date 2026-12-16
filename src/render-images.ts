@@ -2,6 +2,8 @@
 
 import { createRenderedImageFile } from '#image-file.js';
 import { RenderError } from '#render-error.js';
+import type { RenderSource } from '#render-source.js';
+import { sourceBytes } from '#render-source.js';
 import type {
   RenderImageView,
   RenderImagesOptions,
@@ -141,16 +143,16 @@ export const assembleRenderedImages = <const Options extends RenderImagesOptions
  * format, quality), so a resolution or format ladder is one call.
  *
  * @public
- * @param glb - Binary glTF bytes with owned `ArrayBuffer` storage
+ * @param source - Binary glTF bytes with owned `ArrayBuffer` storage, or one implicit surface
  * @param options - Shared settings and the ordered views to render
  * @returns An ordered tuple whose IDs follow the input view tuple
  */
 export const renderImages = async <const Options extends RenderImagesOptions>(
-  glb: Uint8Array<ArrayBuffer>,
+  source: RenderSource,
   options: StrictRenderImagesOptions<Options>,
 ): Promise<RenderedImagesResult<Options>> => {
   try {
-    const raw = await renderManyRaw(glb, serializeImagesOptions(options));
+    const raw = await renderManyRaw(sourceBytes(source), serializeImagesOptions(options));
     // Assembly is inside the funnel, as it is on the renderer façade: a
     // malformed timings payload is a renderer contract violation, not a
     // stray SyntaxError escaping the public taxonomy.

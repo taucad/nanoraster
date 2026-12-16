@@ -18,6 +18,7 @@ mod encode;
 mod glb;
 mod ground;
 mod ground_bake;
+mod implicit;
 mod lighting;
 mod material;
 mod options;
@@ -760,6 +761,9 @@ pub enum RenderError {
     DriverUnsupported(String),
     Gpu(String),
     Encode(String),
+    /// The caller's implicit-surface WGSL does not compile, or names a
+    /// parameter the source does not declare. Deterministic for that source.
+    Shader(String),
 }
 
 impl std::fmt::Display for RenderError {
@@ -770,6 +774,7 @@ impl std::fmt::Display for RenderError {
             Self::DriverUnsupported(m) => write!(f, "driver-unsupported: {m}"),
             Self::Gpu(m) => write!(f, "gpu: {m}"),
             Self::Encode(m) => write!(f, "encode: {m}"),
+            Self::Shader(m) => write!(f, "shader: {m}"),
         }
     }
 }
@@ -1045,6 +1050,7 @@ pub(crate) fn with_view(error: RenderError, id: &str) -> RenderError {
         RenderError::DriverUnsupported(message) => RenderError::DriverUnsupported(context(message)),
         RenderError::Gpu(message) => RenderError::Gpu(context(message)),
         RenderError::Encode(message) => RenderError::Encode(context(message)),
+        RenderError::Shader(message) => RenderError::Shader(context(message)),
     }
 }
 
@@ -1122,7 +1128,9 @@ fn build_plan(
 }
 
 fn parse_scene(glb: &[u8], options: &RenderOptions) -> Result<glb::Scene, RenderError> {
-    if options.sections.is_some() {
+    if implicit::is_implicit_source(glb) {
+        implicit::ImplicitSurface::parse_scene(glb)
+    } else if options.sections.is_some() {
         glb::parse_glb_for_sections(glb)
     } else {
         parse_glb(glb)
@@ -1150,6 +1158,9 @@ async fn run_plan(
             ground::GroundPlan::new(&scene.parsed, plan.iter().map(|entry| &entry.options));
     }
     let cap_build = clock(now) - cap_started;
+    if let Some(surface) = scene.parsed.implicit.clone() {
+        renderer.prepare_implicit(&surface).await?;
+    }
     let upload_started = clock(now);
     let buffers = renderer.ensure_uploaded(&mut scene)?;
     let upload = clock(now) - upload_started;
@@ -1372,6 +1383,9 @@ pub async fn render_rgba(glb: &[u8], options: &RenderOptions) -> Result<Rendered
     let mut scene = render::Scene::new(parsed);
     let result = async {
         let presentation = renderer.prepare_presentation(&scene.parsed, &entry.options)?;
+        if let Some(surface) = scene.parsed.implicit.clone() {
+            renderer.prepare_implicit(&surface).await?;
+        }
         let buffers = renderer.ensure_uploaded(&mut scene)?;
         renderer
             .render_entry_to_rgba(buffers, &presentation, &entry)
@@ -1877,6 +1891,7 @@ mod tests {
             RenderError::Gpu("x".into()),
             RenderError::Encode("x".into()),
             RenderError::DriverUnsupported("x".into()),
+            RenderError::Shader("x".into()),
         ];
         for error in cases {
             assert!(

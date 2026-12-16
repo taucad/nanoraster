@@ -11,6 +11,7 @@ describe('RenderError', () => {
         ['gpu: poll failed', 'gpu'],
         ['parse: unexpected glb magic', 'parse'],
         ['encode: jpeg has no alpha channel', 'encode'],
+        ['shader: implicit.wgsl: expected `;`', 'shader'],
       ];
       for (const [message, code] of cases) {
         const error = RenderError.from(new Error(message));
@@ -54,7 +55,13 @@ describe('RenderError', () => {
   describe('isGpuFault', () => {
     it('should be true for transient GPU faults and false for deterministic faults', () => {
       const gpuFaults: RenderFailureCode[] = ['adapter-unavailable', 'device-lost', 'gpu'];
-      const deterministic: RenderFailureCode[] = ['driver-unsupported', 'parse', 'encode', 'unknown'];
+      const deterministic: RenderFailureCode[] = [
+        'driver-unsupported',
+        'parse',
+        'encode',
+        'shader',
+        'unknown',
+      ];
       for (const code of gpuFaults) {
         expect(new RenderError(code, 'x').isGpuFault).toBe(true);
       }

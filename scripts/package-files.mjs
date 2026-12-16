@@ -8,7 +8,9 @@ import path from 'node:path';
 // (index.node.mjs, its declarations, native-backend.mjs) and the generated
 // NAPI-RS loader it imports (native/index.js). 2026-09-06: +2 for the public
 // GPU-independent RGBA-to-WebP encoder module and its declarations.
-const PACKAGE_FILE_COUNT_CEILING = 36;
+// 2026-12-16: +2 for the render-source module (the implicit-surface input) and
+// its declarations.
+const PACKAGE_FILE_COUNT_CEILING = 38;
 
 export const PACKAGE_FILES = [
   'BREAKING_CHANGES.md',
@@ -40,6 +42,8 @@ export const PACKAGE_FILES = [
   'dist/render-image.mjs',
   'dist/render-images.d.mts',
   'dist/render-images.mjs',
+  'dist/render-source.d.mts',
+  'dist/render-source.mjs',
   'dist/renderer.mjs',
   'dist/wasm/render_wasm.d.ts',
   'dist/wasm/render_wasm.js',

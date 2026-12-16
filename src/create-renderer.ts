@@ -2,6 +2,8 @@
 
 import type { RenderedImageFile } from '#image-file.js';
 import { RenderError } from '#render-error.js';
+import type { RenderSource } from '#render-source.js';
+import { sourceBytes } from '#render-source.js';
 import type {
   RenderImageOptions,
   RenderImagesOptions,
@@ -41,13 +43,10 @@ export type CreateRendererOptions = {
  */
 export type Renderer = {
   /** Render one view to one owned `render.<format>` image on the warm device. */
-  readonly renderImage: (
-    glb: Uint8Array<ArrayBuffer>,
-    options: RenderImageOptions,
-  ) => Promise<RenderedImageFile>;
+  readonly renderImage: (source: RenderSource, options: RenderImageOptions) => Promise<RenderedImageFile>;
   /** Render an ordered plan of identified views (with per-view output overrides) in one call. */
   readonly renderImages: <const Options extends RenderImagesOptions>(
-    glb: Uint8Array<ArrayBuffer>,
+    source: RenderSource,
     options: StrictRenderImagesOptions<Options>,
   ) => Promise<RenderedImagesResult<Options>>;
   /**
@@ -136,8 +135,9 @@ export const createRenderer = async (options?: CreateRendererOptions): Promise<R
     // Validation happens before the enqueue, not inside it: a parse failure is
     // the caller's own and is answered immediately, exactly as the one-shot
     // functions answer it, rather than waiting behind a render in flight.
-    renderImage: async (glb, renderOptions) => {
+    renderImage: async (source, renderOptions) => {
       const request = serializeImageOptions(renderOptions);
+      const glb = sourceBytes(source);
       return enqueue(async () => {
         let bytes: Uint8Array<ArrayBuffer>;
         try {
@@ -148,8 +148,9 @@ export const createRenderer = async (options?: CreateRendererOptions): Promise<R
         return toRenderedImageFile(renderOptions, bytes);
       });
     },
-    renderImages: async (glb, renderOptions) => {
+    renderImages: async (source, renderOptions) => {
       const request = serializeImagesOptions(renderOptions);
+      const glb = sourceBytes(source);
       return enqueue(async () => {
         try {
           return assembleRenderedImages(renderOptions, await handle.renderImages(glb, request));
