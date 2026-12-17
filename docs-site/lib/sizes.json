@@ -1,31 +1,31 @@
 {
-  "version": "0.8.0",
-  "measuredAt": "2026-11-05T05:19:07.003Z",
+  "version": "0.12.0",
+  "measuredAt": "2026-12-17T03:17:15.691Z",
   "wasm": {
-    "raw": 2411949,
-    "gzip": 1090522,
-    "brotli": 890797
+    "raw": 2671533,
+    "gzip": 1184484,
+    "brotli": 960657
   },
   "js": {
-    "raw": 1898,
-    "gzip": 570
+    "raw": 2945,
+    "gzip": 797
   },
   "native": {
-    "android-arm-eabi": 4866152,
-    "android-arm64": 6406964,
-    "darwin-arm64": 6015574,
-    "darwin-x64": 6547987,
-    "freebsd-x64": 7261339,
-    "linux-arm-gnueabihf": 6619508,
-    "linux-arm-musleabihf": 6643057,
-    "linux-arm64-gnu": 6391955,
-    "linux-arm64-musl": 6411551,
-    "linux-ppc64-gnu": 7686407,
-    "linux-s390x-gnu": 8132889,
-    "linux-x64-gnu": 7293328,
-    "linux-x64-musl": 7307428,
-    "win32-arm64-msvc": 7706568,
-    "win32-ia32-msvc": 8562624,
-    "win32-x64-msvc": 9061309
+    "android-arm-eabi": 5069329,
+    "android-arm64": 6655821,
+    "darwin-arm64": 6280151,
+    "darwin-x64": 6839348,
+    "freebsd-x64": 7565460,
+    "linux-arm-gnueabihf": 6893941,
+    "linux-arm-musleabihf": 6915178,
+    "linux-arm64-gnu": 6641812,
+    "linux-arm64-musl": 6661056,
+    "linux-ppc64-gnu": 8014088,
+    "linux-s390x-gnu": 8485146,
+    "linux-x64-gnu": 7596433,
+    "linux-x64-musl": 7612221,
+    "win32-arm64-msvc": 8029129,
+    "win32-ia32-msvc": 8920513,
+    "win32-x64-msvc": 9493438
   }
 }

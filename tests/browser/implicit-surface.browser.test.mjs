@@ -4,6 +4,7 @@
 // next good source still draws.
 import { expect, test } from 'vitest';
 import { createRenderer, RenderError, renderImage } from 'nanoraster';
+import thinShell from '../fixtures/thin-shell.wgsl?raw';
 
 const bounds = { min: [-1, -1, -1], max: [1, 1, 1] };
 const options = {
@@ -66,4 +67,34 @@ test('a source the browser cannot compile is a shader failure before any frame',
   } finally {
     renderer.dispose();
   }
+});
+
+test('a step into a thin wall is bisected onto its surface in both passes', async () => {
+  const shell = { wgsl: thinShell, bounds: { min: [-6, -4, -16], max: [6, 4, 17] } };
+  const view = {
+    width: 64,
+    height: 128,
+    format: 'raw',
+    lines: false,
+    camera: {
+      framing: 'fixed',
+      position: [0, -80, 8],
+      target: [0, 0, 0],
+      up: [0, 0, 1],
+      projection: { kind: 'perspective', verticalFieldOfView: 26 },
+    },
+  };
+  // The fixture's material is red where a hit lies inside the solid.
+  const insideTheWall = (image) => {
+    let count = 0;
+    for (let offset = 0; offset < image.bytes.length; offset += 4) {
+      const [r, g, , a] = image.bytes.subarray(offset, offset + 4);
+      count += a === 255 && r > g + 16 ? 1 : 0;
+    }
+    return count;
+  };
+  const bisected = await renderImage({ implicit: shell }, view);
+  const landed = await renderImage({ implicit: { ...shell, march: { bisections: 0 } } }, view);
+  expect(insideTheWall(bisected)).toBe(0);
+  expect(insideTheWall(landed)).toBeGreaterThan(50);
 });

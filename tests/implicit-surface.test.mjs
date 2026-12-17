@@ -3,6 +3,7 @@
 // under their fixed names, a source that does not compile is a typed `shader`
 // failure before any frame, and the renderer is unharmed by it.
 import { createRenderer, RenderError, renderImage } from '#index.node.js';
+import { readFileSync } from 'node:fs';
 import { expect, test } from 'vitest';
 
 const bounds = { min: [-1, -1, -1], max: [1, 1, 1] };
@@ -146,4 +147,113 @@ test('parameters set override constants by name', async () => {
   const large = await renderImage({ implicit: { wgsl, bounds, parameters: { radius: 0.9 } } }, options);
   expect(pixel(small, 110, 64)[3]).toBe(0);
   expect(pixel(large, 110, 64)[3]).toBe(255);
+});
+
+// The thin-shell fixture: a distance that overestimates carries a plain
+// march's step into the wall, and the pixel shades a point inside the solid
+// (red in the fixture's material), which the AO pass then darkens. Bisection
+// puts every hit back on the surface, so the default picture matches a
+// reference march with tenth-length steps in both passes.
+const shell = {
+  wgsl: readFileSync(new URL('fixtures/thin-shell.wgsl', import.meta.url), 'utf8'),
+  bounds: { min: [-6, -4, -16], max: [6, 4, 17] },
+};
+const intoTheScoop = {
+  width: 64,
+  height: 128,
+  format: 'raw',
+  lines: false,
+  camera: {
+    framing: 'fixed',
+    position: [0, -80, 8],
+    target: [0, 0, 0],
+    up: [0, 0, 1],
+    projection: { kind: 'perspective', verticalFieldOfView: 26 },
+  },
+};
+const insideTheWall = (image) => {
+  let count = 0;
+  for (let offset = 0; offset < image.bytes.length; offset += 4) {
+    const [r, g, , a] = image.bytes.subarray(offset, offset + 4);
+    count += a === 255 && r > g + 16 ? 1 : 0;
+  }
+  return count;
+};
+// Pixels whose coverage differs, pixels both cover whose channels differ by
+// more than 24 levels, and pixels darker than the reference by more than 60
+// summed levels.
+const compare = (image, reference) => {
+  const [a, b] = [image.bytes, reference.bytes];
+  let coverage = 0;
+  let differing = 0;
+  let darker = 0;
+  for (let offset = 0; offset < a.length; offset += 4) {
+    if (a[offset + 3] !== b[offset + 3]) {
+      coverage += 1;
+    } else if (a[offset + 3] === 255) {
+      let largest = 0;
+      for (let channel = 0; channel < 3; channel += 1) {
+        largest = Math.max(largest, Math.abs(a[offset + channel] - b[offset + channel]));
+      }
+      const sum = (bytes) => bytes[offset] + bytes[offset + 1] + bytes[offset + 2];
+      differing += largest > 24 ? 1 : 0;
+      darker += sum(a) + 60 < sum(b) ? 1 : 0;
+    }
+  }
+  return { coverage, differing, darker };
+};
+
+test.each([
+  ['with ambient occlusion', {}],
+  ['without ambient occlusion', { ao: { intensity: 0 } }],
+])('a step into a thin wall is bisected onto its surface, %s', async (_, ao) => {
+  const view = { ...intoTheScoop, ...ao };
+  const reference = await renderImage({ implicit: { ...shell, stepScale: 0.1, maxSteps: 1024 } }, view);
+  const bisected = await renderImage({ implicit: shell }, view);
+  const landed = await renderImage({ implicit: { ...shell, march: { bisections: 0 } } }, view);
+  expect(insideTheWall(reference)).toBe(0);
+  expect(insideTheWall(bisected)).toBe(0);
+  expect(insideTheWall(landed)).toBeGreaterThan(50);
+  const golden = compare(bisected, reference);
+  expect(golden.coverage, JSON.stringify(golden)).toBeLessThanOrEqual(16);
+  expect(golden.differing, JSON.stringify(golden)).toBeLessThanOrEqual(16);
+  expect(golden.darker, JSON.stringify(golden)).toBe(0);
+  const wrong = compare(landed, reference);
+  expect(wrong.differing, JSON.stringify(wrong)).toBeGreaterThan(200);
+  expect(wrong.darker, JSON.stringify(wrong)).toBeGreaterThan(ao.ao ? 10 : 60);
+});
+
+test('march options resolve unresolved rays, relax steps and take a source gradient', async () => {
+  const round = 'fn sdf(p: vec3f) -> f32 { return length(p) - 0.6; }';
+  const covered = (image) =>
+    image.bytes.filter((_, index) => index % 4 === 3 && image.bytes[index] === 255).length;
+  const starved = (unresolved) =>
+    renderImage({ implicit: { wgsl: round, bounds, maxSteps: 1, march: { unresolved } } }, options);
+  expect(covered(await starved('background'))).toBe(0);
+  expect(pixel(await starved('surface'), 64, 64)[3]).toBe(255);
+  const plain = await renderImage({ implicit: { wgsl: round, bounds } }, options);
+  const relaxed = await renderImage(
+    { implicit: { wgsl: round, bounds, march: { relaxation: 1.9 } } },
+    options,
+  );
+  expect(covered(relaxed)).toBe(covered(plain));
+  const offset = await renderImage(
+    { implicit: { wgsl: round, bounds, march: { normalOffset: 0.3 } } },
+    options,
+  );
+  expect(offset.bytes).not.toEqual(plain.bytes);
+  const gradient = `${round}\nfn gradient(p: vec3f) -> vec4f { return vec4f(0.0, 0.0, 1.0, 1.0); }`;
+  const flat = await renderImage(
+    { implicit: { wgsl: gradient, bounds, march: { gradient: true } } },
+    options,
+  );
+  expect(pixel(flat, 40, 64)).toEqual(pixel(flat, 64, 64));
+  expect(pixel(plain, 40, 64)).not.toEqual(pixel(plain, 64, 64));
+  for (const march of [{ bisections: 25 }, { relaxation: 2 }, { normalOffset: 0 }, { gradient: true }]) {
+    const failure = await renderImage({ implicit: { wgsl: round, bounds, march } }, options).catch(
+      (error) => error,
+    );
+    expect(failure.code, JSON.stringify(march)).toBe('parse');
+    expect(failure.message).toContain('implicit.march');
+  }
 });

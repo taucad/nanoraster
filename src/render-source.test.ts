@@ -1,7 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import { RenderError } from '#render-error.js';
 import type { RenderImplicitSurface, RenderSource } from '#render-source.js';
-import { renderImplicitMaxImages, renderImplicitMaxSteps, sourceBytes } from '#render-source.js';
+import {
+  renderImplicitMaxBisections,
+  renderImplicitMaxImages,
+  renderImplicitMaxSteps,
+  sourceBytes,
+} from '#render-source.js';
 
 const bounds = { min: [-1, -1, -1], max: [1, 1, 1] } as const;
 const wgsl = 'fn sdf(p: vec3f) -> f32 { return length(p) - 0.5; }';
@@ -36,6 +41,23 @@ describe('sourceBytes', () => {
     const bytes = sourceBytes({ implicit });
     expect(bytes.includes(0)).toBe(false);
     expect(split(bytes).json).toEqual({ implicit: { ...implicit, images: [] } });
+  });
+
+  it('should send the march options as they are, range checks left to render-core', () => {
+    const march = {
+      bisections: 0,
+      unresolved: 'surface',
+      relaxation: 1.5,
+      normalOffset: 0.01,
+      gradient: true,
+    } as const;
+    expect(split(sourceBytes({ implicit: { wgsl, bounds, march } })).json).toEqual({
+      implicit: { wgsl, bounds, march, images: [] },
+    });
+    const unchecked = { wgsl, bounds, march: { bisections: 99, steps: 1 } };
+    expect(split(sourceBytes({ implicit: unchecked })).json).toEqual({
+      implicit: { ...unchecked, images: [] },
+    });
   });
 
   it('should treat undefined images as none', () => {
@@ -95,6 +117,7 @@ describe('sourceBytes', () => {
       [{ implicit: { bounds } }, 'implicit.wgsl must be a string'],
       [{ implicit: { wgsl, bounds, sources: [] } }, 'unknown property "sources"'],
       [{ implicit: { wgsl, bounds, stepScale: Number.NaN } }, 'finite numbers'],
+      [{ implicit: { wgsl, bounds, march: { relaxation: Number.POSITIVE_INFINITY } } }, 'finite numbers'],
       [{ implicit: { wgsl, bounds, images: {} } }, 'implicit.images must be an array'],
       [{ implicit: { wgsl, bounds, images: [null] } }, 'implicit.images[0] must be an object'],
       [
@@ -149,5 +172,6 @@ describe('sourceBytes', () => {
   it('should publish the input limits', () => {
     expect(renderImplicitMaxSteps).toBe(1024);
     expect(renderImplicitMaxImages).toBe(4);
+    expect(renderImplicitMaxBisections).toBe(24);
   });
 });

@@ -6,6 +6,11 @@ reason = "ttf-parser only parses the repository-pinned Geist font at build time;
 ignoreUntil = 2027-02-15T00:00:00Z
 
 [[IgnoredVulns]]
+id = "RUSTSEC-2026-0685"
+reason = "render-core only uses i_triangle IntTriangulatable and never calls IntTriangle::set_neighbor/remove_neighbor; drop when the i_triangle 0.53 upgrade lands"
+ignoreUntil = 2027-02-15T00:00:00Z
+
+[[IgnoredVulns]]
 id = "GHSA-238p-pmpm-9mq7"
 reason = "katex only reaches the static docs site through mermaid, whose ^0.16 range excludes the 0.18 fix; drop once mermaid allows it"
 ignoreUntil = 2027-01-15T00:00:00Z

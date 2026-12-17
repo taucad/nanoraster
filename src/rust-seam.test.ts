@@ -11,6 +11,11 @@ import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import type { RenderImageOptions } from '#options.js';
 import {
+  renderImplicitMaxBisections,
+  renderImplicitMaxImages,
+  renderImplicitMaxSteps,
+} from '#render-source.js';
+import {
   directionFromOrbit,
   renderImageBloomRadiusRange,
   renderImageMaxGradientStops,
@@ -29,6 +34,7 @@ const read = (path: string): string => readFileSync(resolve(root, path), 'utf8')
 const renderCoreLib = read('rust/render-core/src/lib.rs');
 const renderCoreOptions = read('rust/render-core/src/options.rs');
 const optionsSource = read('src/options.ts');
+const renderCoreImplicit = read('rust/render-core/src/implicit.rs');
 
 const capture = (source: string, pattern: RegExp, what: string): string => {
   const match = pattern.exec(source);
@@ -57,6 +63,20 @@ const defaultFitOrbit = {
 };
 
 describe('TypeScript mirrors of render-core rules', () => {
+  it('pins the implicit-surface limits to render-core', () => {
+    const limit = (name: string): number =>
+      Number(
+        capture(
+          renderCoreImplicit,
+          new RegExp(`const ${name}: (?:u32|usize) = (\\d+);`, 'u'),
+          `${name} in rust/render-core/src/implicit.rs`,
+        ),
+      );
+    expect(renderImplicitMaxSteps).toBe(limit('MAX_STEPS'));
+    expect(renderImplicitMaxImages).toBe(limit('MAX_IMAGES'));
+    expect(renderImplicitMaxBisections).toBe(limit('MAX_BISECTIONS'));
+  });
+
   it('pins the section-plane limit to render-core MAX_SECTION_PLANES', () => {
     const limit = capture(
       renderCoreLib,
