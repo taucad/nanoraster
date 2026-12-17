@@ -1360,7 +1360,7 @@ fn loose_cut(
     if !loops.rings.is_empty() {
         // One owner, so one region: the even-odd fill of every loop, coloured
         // like the exact path colours an owner, by its first shape.
-        let mut overlay = Overlay::with_contours(&loops.rings, &[]);
+        let mut overlay = Overlay::from_subj_and_clip(loops.rings.as_slice(), &[] as &[IntContour<i64>]);
         let shapes = overlay.overlay(OverlayRule::Subject, FillRule::EvenOdd);
         let color = shapes
             .first()
@@ -1386,7 +1386,7 @@ fn fill_regions(
     if rings.is_empty() {
         return Vec::new();
     }
-    let mut overlay = Overlay::with_contours(rings, &[]);
+    let mut overlay = Overlay::from_subj_and_clip(rings, &[] as &[IntContour<i64>]);
     overlay
         .overlay(OverlayRule::Subject, FillRule::EvenOdd)
         .into_iter()
@@ -2145,7 +2145,7 @@ fn boolean(subject: &IntShapes<i64>, clip: &IntShapes<i64>, rule: OverlayRule) -
         OverlayRule::Intersect if clip.is_empty() => return Vec::new(),
         _ => {}
     }
-    Overlay::with_shapes(subject, clip).overlay(rule, FillRule::EvenOdd)
+    Overlay::from_subj_and_clip(subject.as_slice(), clip.as_slice()).overlay(rule, FillRule::EvenOdd)
 }
 
 fn append_region(
