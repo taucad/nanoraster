@@ -97,10 +97,11 @@ export type RenderImplicitMarch = {
   /**
    * Over-relaxation: each step goes this many safe radii, at least 1 and
    * below 2, while the safe spheres at its two ends overlap. Where they do
-   * not, the march returns to the safe step and relaxes no more, so a
-   * distance that never overestimates keeps every hit. Keep 1, which never
-   * relaxes, for a distance that overestimates: a longer step can jump a
-   * thin wall whole.
+   * not, the march returns to the safe step and relaxes no more. A rejected
+   * relaxed step still spends one of `maxSteps`, so a tight step cap can need
+   * raising to keep every hit of a distance that never overestimates. Keep 1,
+   * which never relaxes, for a distance that overestimates: a longer step can
+   * jump a thin wall whole.
    *
    * @default 1
    */

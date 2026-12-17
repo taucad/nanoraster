@@ -34,9 +34,11 @@ shades a source without one. The source declares no entry point, binding or
 `nr_` name, and is compiled unmodified ahead of nanoraster's own text, so a
 compiler's line and column are the source's own.
 
-A pixel marches for colour, ambient occlusion and any section cap, each march
-up to `maxSteps` evaluations plus four for a hit's normal, so a heavy function
-on a software adapter can take seconds per view.
+A pixel marches for colour, ambient occlusion and any section cap. Each march
+takes up to `maxSteps` evaluations, 24 more to search an unresolved ray under
+`unresolved: 'surface'`, `march.bisections` more for a crossing and four for a
+hit's normal, so a heavy function on a software adapter can take seconds per
+view.
 
 ## Tune the march
 

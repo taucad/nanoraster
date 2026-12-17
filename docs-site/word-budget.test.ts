@@ -62,12 +62,13 @@ const countWords = (source: string): number => source.split(/\s+/u).filter(Boole
 // one march costs beside the normal and cap work (490): 14,817.
 // The march options add one public type with its heading, rules and a
 // constants row to `api.mdx` (measured 4,207), and a section on thin walls and
-// the march's knobs to the implicit-surface guide (608): 15,060.
+// the march's knobs to the implicit-surface guide (608): 15,060. The guide's
+// cost sentence names the search and bisection evaluations (624): 15,076.
 const pageCeilings: Readonly<Record<string, number>> = {
   'api.mdx': 4_207,
   'guides/choose-visible-geometry.mdx': 373,
   'guides/render-section-views.mdx': 360,
-  'guides/render-implicit-surfaces.mdx': 608,
+  'guides/render-implicit-surfaces.mdx': 624,
   'guides/format-and-annotate.mdx': 830,
   'guides/frame-the-model.mdx': 620,
   'guides/handle-render-failures.mdx': 560,
@@ -83,7 +84,7 @@ const pageCeilings: Readonly<Record<string, number>> = {
   'install.mdx': 740,
   'tutorial.mdx': 696,
 };
-const siteCeiling = 15_060;
+const siteCeiling = 15_076;
 
 const pages = globSync('**/*.mdx', { cwd: docsDir })
   .toSorted()
