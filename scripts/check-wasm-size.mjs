@@ -353,7 +353,13 @@ const sizes = {
 // crossing bisection, relaxation fallback and unresolved-ray search in the
 // static implicit shader text. Admit exactly the measured deltas; headroom and
 // compressor allowances are unchanged.
-const ceilings = { raw: 2_672_819, gzip9: 1_179_540, brotli11: 957_601 };
+// i_triangle 0.53 (i_overlay 9.3, CI's Rust 1.99.1 and Node 26, 2026-12-17):
+// main e8df727 2,672,226 / 1,184,494 / 960,577 -> 2,645,274 / 1,187,931 /
+// 964,761 (-26,952 / +3,437 / +4,184) on the same CI host. The rewritten
+// overlay and triangulation code is smaller but compresses less well. Raw
+// shrank and keeps its ceiling; admit exactly the measured compressed growth.
+// Headroom and compressor allowances are unchanged.
+const ceilings = { raw: 2_672_819, gzip9: 1_182_977, brotli11: 961_785 };
 
 // `raw` is the artifact and is measured exactly on each build; the ceiling
 // covers the measured host variation without a percentage allowance.

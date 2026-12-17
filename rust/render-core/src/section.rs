@@ -19,6 +19,9 @@ use i_triangle::i_overlay::core::overlay_rule::OverlayRule;
 use i_triangle::i_overlay::i_float::int::point::IntPoint;
 use i_triangle::i_overlay::i_shape::int::shape::{IntContour, IntShapes};
 use i_triangle::int::triangulatable::IntTriangulatable;
+
+/// The empty clip of an overlay that only resolves its subject.
+const NO_CLIP: [IntContour<i64>; 0] = [];
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ops::Bound;
@@ -1360,7 +1363,7 @@ fn loose_cut(
     if !loops.rings.is_empty() {
         // One owner, so one region: the even-odd fill of every loop, coloured
         // like the exact path colours an owner, by its first shape.
-        let mut overlay = Overlay::with_contours(&loops.rings, &[]);
+        let mut overlay = Overlay::from_subj_and_clip(&loops.rings, &NO_CLIP);
         let shapes = overlay.overlay(OverlayRule::Subject, FillRule::EvenOdd);
         let color = shapes
             .first()
@@ -1386,7 +1389,7 @@ fn fill_regions(
     if rings.is_empty() {
         return Vec::new();
     }
-    let mut overlay = Overlay::with_contours(rings, &[]);
+    let mut overlay = Overlay::from_subj_and_clip(rings, &NO_CLIP);
     overlay
         .overlay(OverlayRule::Subject, FillRule::EvenOdd)
         .into_iter()
@@ -2145,7 +2148,7 @@ fn boolean(subject: &IntShapes<i64>, clip: &IntShapes<i64>, rule: OverlayRule) -
         OverlayRule::Intersect if clip.is_empty() => return Vec::new(),
         _ => {}
     }
-    Overlay::with_shapes(subject, clip).overlay(rule, FillRule::EvenOdd)
+    Overlay::from_subj_and_clip(subject, clip).overlay(rule, FillRule::EvenOdd)
 }
 
 fn append_region(
