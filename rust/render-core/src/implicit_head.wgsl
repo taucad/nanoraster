@@ -1,12 +1,13 @@
 // Implicit-surface pass, part 1 of 2: NanoRaster's declarations. The module
 // is the caller's WGSL unmodified (first, so compiler positions are the
 // caller's own), this file, `lighting.wgsl` (the same text the mesh module
-// includes), one of the two `implicit_material_*.wgsl` files and
-// `implicit_tail.wgsl`.
+// includes), one of the two `implicit_material_*.wgsl` files, one of the two
+// `implicit_gradient_*.wgsl` files and `implicit_tail.wgsl`.
 //
 // The caller's source defines `fn sdf(p: vec3f) -> f32` and may define
 // `fn material(p: vec3f)` returning a struct with `color: vec3f` (linear RGB),
-// `roughness: f32` and `metallic: f32`. It declares no entry point and no
+// `roughness: f32` and `metallic: f32`, and, when `march.gradient` asks for
+// it, `fn gradient(p: vec3f) -> vec4f`. It declares no entry point and no
 // resource binding, and no module-scope name that starts with `nr_`. It reads
 // its images through the fixed names below.
 
@@ -66,7 +67,15 @@ struct nr_Implicit {
     hit_distance: f32,
     // Offset of the four normal taps around the hit.
     normal_offset: f32,
-    reserved: f32,
+    // Halvings of the bracket a step that crossed the surface leaves behind;
+    // 0 takes the sample past the surface as the hit.
+    bisections: u32,
+    // Step multiple while the safe spheres overlap; 1 never relaxes.
+    relaxation: f32,
+    // 1: a ray out of steps searches the rest of its interval and is drawn as
+    // surface; 0: it is background.
+    unresolved: u32,
+    reserved: vec2<f32>,
 }
 
 @group(1) @binding(0) var<uniform> nr_implicit: nr_Implicit;

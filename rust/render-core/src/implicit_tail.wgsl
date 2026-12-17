@@ -46,9 +46,24 @@ fn nr_normal(p: vec3<f32>, offset: f32) -> vec3<f32> {
     return n;
 }
 
+// Uniform samples an unresolved ray takes over the rest of its interval.
+const nr_SEARCH_SAMPLES: u32 = 24u;
+
 // Sphere-trace the ray that leaves the box at `exit`, from where it enters.
 // With surfaces clipped, the ray marches only through the part every section
 // plane keeps (as `fs_mesh` discards the rest), so it sees past a cut.
+//
+// A step that lands past the surface (a field that overestimates its
+// distance carries it into the solid) has bracketed the surface between the
+// last two samples: the march halves that bracket `bisections` times and hits
+// its solid end, on the surface, instead of shading the point it landed on.
+// With `relaxation` above 1 a step goes that many safe radii while the safe
+// spheres at its two ends overlap; where they do not, the march returns to
+// the safe step and relaxes no more (Keinert et al. 2014). A ray that runs out
+// of steps has proved only the space behind it empty: by `unresolved` it is
+// background, or it samples the rest of its interval `nr_SEARCH_SAMPLES` times,
+// bisects the first sign change and otherwise takes its closest approach, as
+// surface. `sdf` keeps one call site: march, bisection and search share it.
 fn nr_trace(exit: vec3<f32>) -> nr_Hit {
     let view = nr_frame.view;
     let rotation = mat3x3<f32>(view[0].xyz, view[1].xyz, view[2].xyz);
@@ -96,20 +111,123 @@ fn nr_trace(exit: vec3<f32>) -> nr_Hit {
     var cap = false;
     // The eye is inside the solid: march through it to where the ray leaves.
     var inside = false;
+    // March samples; bisection and search samples are not counted.
     var steps = 0u;
     if (!empty && t <= t_max) {
-        for (; steps < nr_implicit.max_steps; steps++) {
+        let bisections = nr_implicit.bisections;
+        let search = select(0u, nr_SEARCH_SAMPLES, nr_implicit.unresolved != 0u);
+        // The last march sample, its distance and its scaled safe radius.
+        var t_prev = t;
+        var r_prev = 0.0;
+        var omega = nr_implicit.relaxation;
+        var relaxed = false;
+        // The bracket [low, high] being halved, and the halvings left.
+        var refine = 0u;
+        var low = 0.0;
+        var high = 0.0;
+        var searching = false;
+        var search_dt = 0.0;
+        var search_left = 0u;
+        // The march sample nearest the surface for its pixel footprint, which
+        // grows with `t` in perspective and is constant in orthographic.
+        var close_ratio = 3.0e38;
+        var close_t = t;
+        var unresolved = false;
+        let footprint = select(1.0, 0.0, nr_frame.orthographic != 0u);
+        // March and search bisect at most once: one bracket ends the ray.
+        for (var i = 0u; i < nr_implicit.max_steps + search + bisections; i++) {
+            if (refine == 0u && !searching && steps == nr_implicit.max_steps) {
+                // Out of steps: background, or a search of what is left.
+                if (search == 0u) { break; }
+                searching = true;
+                search_left = search;
+                search_dt = (t_max - t_prev) / f32(search);
+                if (!(search_dt > 0.0)) {
+                    unresolved = true;
+                    break;
+                }
+                t = t_prev + search_dt;
+            }
             let d = sdf(origin + direction * t);
-            inside = inside || (steps == 0u && t <= 0.0 && cut < 0 && d < 0.0);
+            if (refine > 0u) {
+                if (select(d, -d, inside) > 0.0) { low = t; } else { high = t; }
+                refine -= 1u;
+                t = select(0.5 * (low + high), high, refine == 0u);
+                if (refine == 0u) {
+                    hit = true;
+                    break;
+                }
+                continue;
+            }
+            if (searching) {
+                // Only a sign change brackets the surface; every march sample
+                // before it was outside.
+                if (select(d, -d, inside) <= 0.0) {
+                    if (bisections == 0u) {
+                        hit = true;
+                        break;
+                    }
+                    low = t - search_dt;
+                    high = t;
+                    refine = bisections;
+                    t = 0.5 * (low + high);
+                    continue;
+                }
+                search_left -= 1u;
+                if (search_left == 0u) {
+                    unresolved = true;
+                    break;
+                }
+                t += search_dt;
+                continue;
+            }
+            let first = steps == 0u;
+            steps += 1u;
+            inside = inside || (first && t <= 0.0 && cut < 0 && d < 0.0);
             let distance = select(d, -d, inside);
+            // The relaxed step left a gap between the two safe spheres:
+            // back to the safe step from the last sample.
+            if (relaxed && abs(distance) * nr_implicit.step_scale + r_prev < t - t_prev) {
+                omega = 1.0;
+                relaxed = false;
+                t = t_prev + r_prev;
+                continue;
+            }
+            relaxed = false;
+            // Past the surface: [t_prev, t] holds it.
+            if (!first && bisections > 0u && distance < -nr_implicit.hit_distance) {
+                low = t_prev;
+                high = t;
+                refine = bisections;
+                t = 0.5 * (low + high);
+                continue;
+            }
             if (distance < nr_implicit.hit_distance) {
                 hit = true;
                 // Inside the solid where a plane opened it: the cut face.
-                cap = steps == 0u && cut >= 0 && d < 0.0;
+                cap = first && cut >= 0 && d < 0.0;
                 break;
             }
-            t += distance * nr_implicit.step_scale;
-            if (t > t_max) { break; }
+            let ratio = distance / max(mix(1.0, t, footprint), 1e-30);
+            if (ratio < close_ratio) {
+                close_ratio = ratio;
+                close_t = t;
+            }
+            t_prev = t;
+            r_prev = distance * nr_implicit.step_scale;
+            relaxed = omega > 1.0 && !inside;
+            t += r_prev * select(1.0, omega, relaxed);
+            if (t > t_max) {
+                // A relaxed step past the end retries as a safe one.
+                if (!relaxed || t_prev + r_prev > t_max) { break; }
+                omega = 1.0;
+                relaxed = false;
+                t = t_prev + r_prev;
+            }
+        }
+        if (unresolved) {
+            t = close_t;
+            hit = true;
         }
     }
     let position = origin + direction * t;
@@ -118,7 +236,7 @@ fn nr_trace(exit: vec3<f32>) -> nr_Hit {
         let plane = nr_frame.section_planes[u32(cut)] * nr_implicit.local_to_world;
         normal = -normalize(plane.xyz);
     } else if (hit) {
-        let gradient = nr_normal(position, nr_implicit.normal_offset);
+        let gradient = nr_gradient(position, nr_implicit.normal_offset);
         // Seen from inside, the face turns toward the eye as a double-sided
         // mesh's back face does.
         if (dot(gradient, gradient) > 0.0) { normal = select(1.0, -1.0, inside) * normalize(gradient); }

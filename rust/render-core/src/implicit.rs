@@ -20,9 +20,12 @@ use crate::glb::{self, MODE_TRIANGLES, Material, MeshAsset, MeshInstance, Primit
 /// `sdf` evaluations per march (the colour pass and the AO pass each march).
 pub(crate) const MAX_STEPS: u32 = 1024;
 const DEFAULT_STEPS: u32 = 256;
+/// Most bisections of a crossed bracket: 24 halvings reach `f32` precision.
+pub(crate) const MAX_BISECTIONS: u32 = 24;
+const DEFAULT_BISECTIONS: u32 = 12;
 /// Largest accepted source, in bytes.
 const MAX_SOURCE_BYTES: usize = 1 << 20;
-const UNIFORM_FLOATS: usize = 48;
+const UNIFORM_FLOATS: usize = 52;
 /// Image slots of `implicit_head.wgsl`.
 pub(crate) const MAX_IMAGES: usize = 4;
 const MAX_IMAGE_2D_SIDE: u32 = 4096;
@@ -67,6 +70,32 @@ impl Default for ConstantMaterial {
             metallic: 0.0,
         }
     }
+}
+
+/// What a ray that runs out of steps draws.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Unresolved {
+    /// Nothing: the pixel shows what lies behind the surface's box.
+    #[default]
+    Background,
+    /// The surface where a search of the rest of the ray finds a sign
+    /// change, or else at the ray's closest approach.
+    Surface,
+}
+
+/// How the march resolves crossings, unresolved rays and normals.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct MarchRequest {
+    bisections: Option<u32>,
+    #[serde(default)]
+    unresolved: Unresolved,
+    relaxation: Option<f32>,
+    normal_offset: Option<f32>,
+    /// The source defines `fn gradient(p: vec3f) -> vec4f` for normals.
+    #[serde(default)]
+    gradient: bool,
 }
 
 /// Texel formats an image may have. All five filter on every WebGPU device.
@@ -171,6 +200,8 @@ struct ImplicitRequest {
     step_scale: Option<f32>,
     hit_distance: Option<f32>,
     #[serde(default)]
+    march: MarchRequest,
+    #[serde(default)]
     images: Vec<ImageRequest>,
 }
 
@@ -187,11 +218,13 @@ pub(crate) struct ImplicitSurface {
     /// Whether the source defines `material`, which then shades it; the
     /// constant material shades a source without one.
     source_material: bool,
+    /// Whether the source's `gradient` gives the normal where it is valid.
+    source_gradient: bool,
     parameters: Vec<(String, f64)>,
     uniform: [f32; UNIFORM_FLOATS],
     images: Vec<ImplicitImage>,
     /// Identity of the compiled pipelines: source, parameter values and the
-    /// material route. Everything else is a uniform or a bound resource.
+    /// material and gradient routes. Everything else is a uniform or a bound resource.
     pub(crate) pipeline_key: u64,
 }
 
@@ -438,6 +471,21 @@ impl ImplicitSurface {
         if !(hit_distance > 0.0 && hit_distance.is_finite()) {
             return Err("implicit.hitDistance must be a positive finite number".into());
         }
+        let march = request.march;
+        let bisections = march.bisections.unwrap_or(DEFAULT_BISECTIONS);
+        if bisections > MAX_BISECTIONS {
+            return Err(format!(
+                "implicit.march.bisections must be from 0 to {MAX_BISECTIONS}"
+            ));
+        }
+        let relaxation = march.relaxation.unwrap_or(1.0);
+        if !(1.0..2.0).contains(&relaxation) {
+            return Err("implicit.march.relaxation must be at least 1 and below 2".into());
+        }
+        let normal_offset = march.normal_offset.unwrap_or(2.0 * hit_distance);
+        if !(normal_offset > 0.0 && normal_offset.is_finite()) {
+            return Err("implicit.march.normalOffset must be a positive finite number".into());
+        }
         // JSON carries no non-finite number, so every value is finite.
         for name in request.parameters.keys() {
             if !identifier(name) || name.starts_with("nr_") {
@@ -449,6 +497,12 @@ impl ImplicitSurface {
         // The source's own `material` always wins; the option shades a
         // source that has none.
         let source_material = declares_function(&tokens, "material");
+        if march.gradient && !declares_function(&tokens, "gradient") {
+            return Err(
+                "implicit.march.gradient needs the source to define `fn gradient(p: vec3f) -> vec4f`"
+                    .into(),
+            );
+        }
         let constant = request.material.unwrap_or_default();
         if !(constant.color.iter().all(|c| c.is_finite() && *c >= 0.0)
             && (0.0..=1.0).contains(&constant.roughness)
@@ -469,7 +523,10 @@ impl ImplicitSurface {
         uniform[43] = constant.roughness;
         uniform[44] = constant.metallic;
         uniform[45] = hit_distance;
-        uniform[46] = 2.0 * hit_distance;
+        uniform[46] = normal_offset;
+        uniform[47] = f32::from_bits(bisections);
+        uniform[48] = relaxation;
+        uniform[49] = f32::from_bits(u32::from(march.unresolved == Unresolved::Surface));
 
         // A name keys its override, or the override's `@id` when it has one.
         let ids = override_ids(&tokens);
@@ -486,6 +543,7 @@ impl ImplicitSurface {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         request.wgsl.hash(&mut hasher);
         source_material.hash(&mut hasher);
+        march.gradient.hash(&mut hasher);
         for (name, value) in &parameters {
             name.hash(&mut hasher);
             value.to_bits().hash(&mut hasher);
@@ -493,6 +551,7 @@ impl ImplicitSurface {
         let surface = Self {
             wgsl: request.wgsl,
             source_material,
+            source_gradient: march.gradient,
             parameters,
             uniform,
             images,
@@ -772,6 +831,11 @@ fn module_source(surface: &ImplicitSurface) -> String {
             include_str!("implicit_material_source.wgsl")
         } else {
             include_str!("implicit_material_constant.wgsl")
+        },
+        if surface.source_gradient {
+            include_str!("implicit_gradient_source.wgsl")
+        } else {
+            include_str!("implicit_gradient_taps.wgsl")
         },
         include_str!("implicit_tail.wgsl"),
     ]
@@ -1055,6 +1119,14 @@ mod tests {
             (r#","parameters":{"1a":1}"#, "parameters"),
             (r#","material":{"roughness":2}"#, "material"),
             (r#","sources":[]"#, "unknown field"),
+            (r#","march":{"bisections":25}"#, "march.bisections"),
+            (r#","march":{"bisections":-1}"#, "invalid value"),
+            (r#","march":{"relaxation":2}"#, "march.relaxation"),
+            (r#","march":{"relaxation":0.5}"#, "march.relaxation"),
+            (r#","march":{"normalOffset":0}"#, "march.normalOffset"),
+            (r#","march":{"unresolved":"miss"}"#, "unknown variant"),
+            (r#","march":{"gradient":true}"#, "fn gradient"),
+            (r#","march":{"steps":1}"#, "unknown field"),
         ] {
             let error = parse(&format!("{{{SPHERE}{extra}}}")).expect_err(extra);
             assert!(error.contains(expected), "{extra}: {error}");
@@ -1065,6 +1137,62 @@ mod tests {
         let error = parse(r#"{"wgsl":"fn sdf(p: vec3f) -> f32 { return 0.0; }","bounds":{"min":[1,0,0],"max":[1,1,1]}}"#)
             .expect_err("flat bounds");
         assert!(error.contains("bounds"));
+    }
+
+    #[test]
+    fn the_march_options_reach_the_uniform_block() {
+        let uniform = |extra: &str| {
+            parse(&format!("{{{SPHERE}{extra}}}"))
+                .expect("valid")
+                .implicit
+                .expect("implicit")
+                .uniform
+        };
+        // Defaults: 12 bisections, no relaxation, unresolved rays are
+        // background, the taps twice the hit distance out.
+        let defaults = uniform("");
+        assert_eq!(defaults[45], 2.0 * 3f32.sqrt() * 1e-4);
+        assert_eq!(defaults[46], 2.0 * defaults[45]);
+        assert_eq!(defaults[47].to_bits(), DEFAULT_BISECTIONS);
+        assert_eq!(defaults[48], 1.0);
+        assert_eq!(defaults[49].to_bits(), 0);
+        let set = uniform(
+            r#","hitDistance":0.01,"march":{"bisections":0,"unresolved":"surface","relaxation":1.5,"normalOffset":0.05}"#,
+        );
+        assert_eq!(set[45], 0.01);
+        assert_eq!(set[46], 0.05);
+        assert_eq!(set[47].to_bits(), 0);
+        assert_eq!(set[48], 1.5);
+        assert_eq!(set[49].to_bits(), 1);
+        assert_eq!(
+            uniform(r#","march":{"bisections":24,"unresolved":"background"}"#)[47].to_bits(),
+            MAX_BISECTIONS
+        );
+    }
+
+    #[test]
+    fn a_source_gradient_is_its_own_module() {
+        let wgsl = "fn sdf(p: vec3f) -> f32 { return length(p) - 0.5; } fn gradient(p: vec3f) -> vec4f { return vec4f(p, 1.0); }";
+        let surface = |march: &str| {
+            parse(&format!(
+                r#"{{"wgsl":{},"bounds":{{"min":[-1,-1,-1],"max":[1,1,1]}}{march}}}"#,
+                serde_json::to_string(wgsl).unwrap()
+            ))
+            .expect("valid")
+            .implicit
+            .expect("implicit")
+        };
+        // A source may define `gradient` and not use it for normals.
+        let taps = surface("");
+        let source = surface(r#","march":{"gradient":true}"#);
+        assert!(!taps.source_gradient && source.source_gradient);
+        assert_ne!(taps.pipeline_key, source.pipeline_key);
+        assert!(module_source(&taps).contains(include_str!("implicit_gradient_taps.wgsl")));
+        assert!(module_source(&source).contains(include_str!("implicit_gradient_source.wgsl")));
+        assert_eq!(
+            surface(r#","march":{"gradient":false}"#).pipeline_key,
+            taps.pipeline_key
+        );
     }
 
     fn with_images(images: &str, texels: &[u8]) -> Result<glb::Scene, String> {
@@ -1495,5 +1623,97 @@ fn material(p: vec3f) -> Paint {
             let parameters = format!(r#","parameters":{{"radius":0.{}}}"#, step + 1);
             render(&mut renderer, &surface(radius, &parameters), FRAME).expect("value set");
         }
+    }
+
+    /// The thin-shell fixture every host draws: a distance that overestimates
+    /// leaves a wall a plain march steps into; red marks a hit inside it.
+    const THIN_SHELL: &str = include_str!("../../../tests/fixtures/thin-shell.wgsl");
+
+    #[test]
+    fn a_step_past_a_thin_wall_is_bisected_onto_it() {
+        let mut renderer =
+            pollster::block_on(crate::Renderer::new(wgpu::PowerPreference::HighPerformance))
+                .expect("adapter");
+        // Into the scoop, as the shell's thin side faces the camera.
+        let view = r#"{"format":"raw","width":64,"height":64,"lines":false,"camera":{"framing":"fixed","position":[0,-80,8],"target":[0,0,0],"up":[0,0,1],"projection":{"kind":"perspective","verticalFieldOfView":26}}}"#;
+        let shell = |march: &str| {
+            source(&format!(
+                r#"{{"wgsl":{},"bounds":{{"min":[-6,-4,-16],"max":[6,4,17]}}{march}}}"#,
+                serde_json::to_string(THIN_SHELL).unwrap()
+            ))
+        };
+        let inside = |image: &[u8]| {
+            image
+                .chunks(4)
+                .filter(|p| p[3] == 255 && p[0] > p[1].saturating_add(16))
+                .count()
+        };
+        for ao in ["", r#""ao":{"intensity":0},"#] {
+            let options = view.replace(r#""lines""#, &format!(r#"{ao}"lines""#));
+            let landed = render(
+                &mut renderer,
+                &shell(r#","march":{"bisections":0}"#),
+                &options,
+            )
+            .expect("landed");
+            let bisected = render(&mut renderer, &shell(""), &options).expect("bisected");
+            let wrong = inside(&landed);
+            assert!(wrong > 50, "{wrong} hits inside the wall");
+            assert_eq!(inside(&bisected), 0);
+        }
+    }
+
+    #[test]
+    fn unresolved_rays_and_source_gradients_follow_the_march() {
+        let mut renderer =
+            pollster::block_on(crate::Renderer::new(wgpu::PowerPreference::HighPerformance))
+                .expect("adapter");
+        let sphere = "fn sdf(p: vec3f) -> f32 { return length(p) - 0.6; }";
+        let covered = |image: &[u8]| image.chunks(4).filter(|p| p[3] == 255).count();
+        // One step reaches no surface: background, or the search's crossing.
+        let starved = |unresolved: &str| {
+            surface(
+                sphere,
+                &format!(r#","maxSteps":1,"march":{{"unresolved":"{unresolved}"}}"#),
+            )
+        };
+        let background = render(&mut renderer, &starved("background"), FRAME).expect("background");
+        let searched = render(&mut renderer, &starved("surface"), FRAME).expect("surface");
+        assert_eq!(covered(&background), 0);
+        assert_eq!(pixel(&searched, 32, 32)[3], 255);
+        // A ray past the sphere finds no crossing: drawn at its closest approach.
+        assert_eq!(pixel(&searched, 1, 1)[3], 255);
+        // Relaxation and a near normal offset keep an exact sphere's picture.
+        let plain = render(&mut renderer, &surface(sphere, ""), FRAME).expect("plain");
+        let relaxed = render(
+            &mut renderer,
+            &surface(
+                sphere,
+                r#","march":{"relaxation":1.9,"normalOffset":0.002}"#,
+            ),
+            FRAME,
+        )
+        .expect("relaxed");
+        assert_eq!(covered(&relaxed), covered(&plain));
+        assert_eq!(pixel(&relaxed, 32, 32), pixel(&plain, 32, 32));
+        // A valid gradient of +Z flattens the shading; an invalid one is the taps'.
+        let gradient = |w: &str| {
+            surface(
+                &format!(
+                    "{sphere}\nfn gradient(p: vec3f) -> vec4f {{ return vec4f(0.0, 0.0, 1.0, {w}); }}"
+                ),
+                r#","march":{"gradient":true}"#,
+            )
+        };
+        let unoccluded = FRAME.replace(
+            r#""format":"raw","#,
+            r#""format":"raw","ao":{"intensity":0},"#,
+        );
+        let flat = render(&mut renderer, &gradient("1.0"), &unoccluded).expect("flat");
+        assert_eq!(pixel(&flat, 20, 32), pixel(&flat, 32, 32));
+        let round = render(&mut renderer, &surface(sphere, ""), &unoccluded).expect("round");
+        assert_ne!(pixel(&round, 20, 32), pixel(&round, 32, 32));
+        let invalid = render(&mut renderer, &gradient("0.0"), FRAME).expect("invalid");
+        assert_eq!(invalid, plain);
     }
 }

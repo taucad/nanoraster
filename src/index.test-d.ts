@@ -53,6 +53,7 @@ expectTypeOf<keyof RenderModule>().toEqualTypeOf<
   | 'renderImageViewIdPattern'
   | 'renderImageZoomRange'
   | 'renderImages'
+  | 'renderImplicitMaxBisections'
   | 'renderImplicitMaxImages'
   | 'renderImplicitMaxSteps'
   | 'orbitFromDirection'
@@ -837,6 +838,13 @@ const implicitSurface = {
   material: { color: [0.8, 0.2, 0.2], roughness: 0.4 },
   maxSteps: renderModule.renderImplicitMaxSteps,
   stepScale: 0.8,
+  march: {
+    bisections: renderModule.renderImplicitMaxBisections,
+    unresolved: 'surface',
+    relaxation: 1.4,
+    normalOffset: 0.02,
+    gradient: true,
+  },
   images: [
     {
       dimension: '2d',
@@ -865,5 +873,17 @@ const flatVolume: renderModule.RenderImplicitImage = {
   texels: new Uint8Array(1),
 };
 void flatVolume;
+expectTypeOf<NonNullable<renderModule.RenderImplicitMarch['unresolved']>>().toEqualTypeOf<
+  'background' | 'surface'
+>();
+expectTypeOf<renderModule.RenderImplicitSurface['march']>().toEqualTypeOf<
+  renderModule.RenderImplicitMarch | undefined
+>();
+// @ts-expect-error an unresolved ray is background or surface, nothing else
+const missedRay: renderModule.RenderImplicitMarch = { unresolved: 'miss' };
+void missedRay;
+// @ts-expect-error a source gradient is turned on, not named
+const namedGradient: renderModule.RenderImplicitMarch = { gradient: 'grad' };
+void namedGradient;
 // @ts-expect-error a source is GLB bytes or `{ implicit }`, nothing else
 void renderImage({ wgsl: implicitSurface.wgsl }, { format: 'png' });

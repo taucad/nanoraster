@@ -115,6 +115,7 @@ export type RenderImplicitSurface = {
   readonly maxSteps?: number;
   readonly stepScale?: number;
   readonly hitDistance?: number;
+  readonly march?: RenderImplicitMarch;
   readonly images?: readonly RenderImplicitImage[];
 };
 ```
@@ -129,6 +130,23 @@ export type RenderImplicitSurface = {
 - `transform` is a column-major 4x4 into the scene; `maxSteps` runs 1 to 1,024
   (default 256), `stepScale` above 0 to 1, `hitDistance` defaults to 1e-4 of
   the bounds diagonal.
+
+### `RenderImplicitMarch`
+
+```typescript
+export type RenderImplicitMarch = {
+  readonly bisections?: number; // 0 to 24, default 12
+  readonly unresolved?: 'background' | 'surface'; // default 'background'
+  readonly relaxation?: number; // 1 to below 2, default 1
+  readonly normalOffset?: number; // default twice hitDistance
+  readonly gradient?: boolean; // default false
+};
+```
+
+A step that lands past the surface is bisected back onto it in the colour and
+AO passes. A ray out of steps is drawn, by `unresolved`, as background or as
+surface at the first sign change of 24 further samples, else at its closest
+approach. Relaxed steps fall back to the safe step where the safe spheres part.
 
 ### `RenderImplicitImage`
 
@@ -880,6 +898,7 @@ values; the table describes each range. Import them so caller-side checks cannot
 | `renderImageEmitterLightGainRange`         | `readonly [0, 1000]`                      | linear multiplier           | `emitters.lights.gain`         |
 | `renderImplicitMaxSteps`                   | `1024`                                    | `sdf` evaluations per march | `implicit.maxSteps`            |
 | `renderImplicitMaxImages`                  | `4`                                       | images per surface          | `implicit.images`              |
+| `renderImplicitMaxBisections`              | `24`                                      | halvings per crossing       | `implicit.march.bisections`    |
 
 ```typescript
 import { renderImageDimensionRange } from 'nanoraster';
@@ -979,3 +998,5 @@ The simultaneous retained-half-space plane cap for one request.
 ### `renderImplicitMaxSteps`
 
 ### `renderImplicitMaxImages`
+
+### `renderImplicitMaxBisections`
