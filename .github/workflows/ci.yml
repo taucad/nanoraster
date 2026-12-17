@@ -596,9 +596,8 @@ jobs:
       - name: Benchmark the pull request
         run: |
           pnpm run build:napi:bench
-          node bench/gated.mjs > /tmp/current-benchmark.json
           node --expose-gc bench/presentation.mjs > /tmp/presentation-benchmark.json
-      - name: Benchmark main on the same runner
+      - name: Build main on the same runner
         shell: bash
         run: |
           base_directory="$(mktemp -d)"
@@ -613,7 +612,23 @@ jobs:
             else
               pnpm run build:napi
             fi
-            node bench/gated.mjs > /tmp/base-benchmark.json
+            echo "$base_directory" > /tmp/base-directory
+          fi
+      - name: Measure the pull request and main alternately
+        shell: bash
+        # One runner's speed drifts over a job, so measuring the pull request
+        # and then main can charge the drift to the change. Alternate the two
+        # over three rounds and keep each side's fastest median.
+        run: |
+          for round in 1 2 3; do
+            node bench/gated.mjs > "/tmp/current-benchmark-$round.json"
+            if [[ -f /tmp/base-directory ]]; then
+              (cd "$(cat /tmp/base-directory)" && node bench/gated.mjs > "/tmp/base-benchmark-$round.json")
+            fi
+          done
+          node scripts/fastest-benchmark.mjs /tmp/current-benchmark.json /tmp/current-benchmark-*.json
+          if [[ -f /tmp/base-directory ]]; then
+            node scripts/fastest-benchmark.mjs /tmp/base-benchmark.json /tmp/base-benchmark-*.json
           fi
       - id: compare
         continue-on-error: true # Origin: the following always-run comment must report the failed comparison before the gate closes.

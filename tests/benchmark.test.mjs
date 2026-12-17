@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
 import { compareBenchmark } from '../scripts/compare-benchmark.mjs';
+import { fastestBenchmark } from '../scripts/fastest-benchmark.mjs';
 
 const base = {
   name: 'gear-v1',
@@ -25,5 +26,12 @@ describe('benchmark admission', () => {
 
   it('treats a renamed benchmark as explicit admission', () => {
     assert.equal(compareBenchmark({ ...base, name: 'gear-v2' }, base).failed, false);
+  });
+});
+
+describe('alternating benchmark rounds', () => {
+  it('keeps the report with the lowest median', () => {
+    const rounds = [130, 101, 117].map((medianMs) => ({ ...base, medianMs }));
+    assert.equal(fastestBenchmark(rounds), rounds[1]);
   });
 });
