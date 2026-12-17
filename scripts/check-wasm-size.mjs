@@ -353,7 +353,14 @@ const sizes = {
 // crossing bisection, relaxation fallback and unresolved-ray search in the
 // static implicit shader text. Admit exactly the measured deltas; headroom and
 // compressor allowances are unchanged.
-const ceilings = { raw: 2_672_819, gzip9: 1_179_540, brotli11: 957_601 };
+// i_triangle 0.53 (Rust 1.99.1, Node 22.23.5, 2026-12-17): same-host main
+// a0a09bc 2,671,533 / 1,184,484 / 960,657 -> 2,644,051 / 1,187,875 / 964,352
+// (-27,482 / +3,391 / +3,695). The bytes are i_triangle 0.53, i_overlay 9.3,
+// i_shape 5 and i_float 5 behind the unchanged section-cap triangulation and
+// boolean: smaller code that compresses less well. Admit exactly the measured
+// gzip-9 and brotli-11 growth; raw shrank and keeps its ceiling. Headroom and
+// compressor allowances are unchanged.
+const ceilings = { raw: 2_672_819, gzip9: 1_182_931, brotli11: 961_296 };
 
 // `raw` is the artifact and is measured exactly on each build; the ceiling
 // covers the measured host variation without a percentage allowance.
