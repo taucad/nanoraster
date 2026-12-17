@@ -9,6 +9,9 @@ export const renderImplicitMaxSteps = 1024;
 /** Most images one implicit surface may carry. @public */
 export const renderImplicitMaxImages = 4;
 
+/** Largest `march.bisections` an implicit surface may ask for. @public */
+export const renderImplicitMaxBisections = 24;
+
 /**
  * Texel format of an implicit-surface image. Every one filters on every
  * WebGPU device; the source reads it as `f32` channels.
@@ -62,6 +65,60 @@ export type RenderImplicitImage =
     });
 
 /**
+ * How the sphere trace of an implicit surface resolves what a plain march
+ * gets wrong: a step that lands past the surface, a ray that runs out of
+ * steps, the step length, and the normal at a hit. Every member is optional,
+ * and an omitted `march` takes every default.
+ *
+ * @public
+ */
+export type RenderImplicitMarch = {
+  /**
+   * Halvings of the bracket a step leaves behind when it lands past the
+   * surface, from 0 to {@link renderImplicitMaxBisections}. A distance that
+   * overestimates (an approximate ellipsoid, a subtracted shape) carries a
+   * step into a thin wall; the bisection puts the hit back on the surface,
+   * in the colour pass and the ambient-occlusion pass alike. Only a ray that
+   * crosses pays for it. 0 takes the sample past the surface as the hit.
+   *
+   * @default 12
+   */
+  readonly bisections?: number;
+  /**
+   * What a ray that runs out of `maxSteps` draws. `'background'` draws
+   * nothing there. `'surface'` samples the rest of the ray 24 times, bisects
+   * the first sign change it finds and otherwise takes the march's closest
+   * approach to the surface, and draws the surface there: a ray that ran out
+   * has proved only that nothing lies behind its last step.
+   *
+   * @default 'background'
+   */
+  readonly unresolved?: 'background' | 'surface';
+  /**
+   * Over-relaxation: each step goes this many safe radii, at least 1 and
+   * below 2, while the safe spheres at its two ends overlap. Where they do
+   * not, the march returns to the safe step and relaxes no more, so a
+   * distance that never overestimates keeps every hit. Keep 1, which never
+   * relaxes, for a distance that overestimates: a longer step can jump a
+   * thin wall whole.
+   *
+   * @default 1
+   */
+  readonly relaxation?: number;
+  /** Offset of the four normal taps around a hit, in the surface's units. @default twice `hitDistance` */
+  readonly normalOffset?: number;
+  /**
+   * The source defines `fn gradient(p: vec3f) -> vec4f`: the outward
+   * gradient of `sdf` in `xyz`, and `w` above 0.5 where it is valid. A hit's
+   * normal is that gradient where it is valid and non-zero, and the four taps
+   * elsewhere. A source without the function fails with the `parse` code.
+   *
+   * @default false
+   */
+  readonly gradient?: boolean;
+};
+
+/**
  * A surface defined by a signed-distance function written in WGSL. NanoRaster
  * sphere-traces it inside `bounds` and then lights, occludes, tone-maps and
  * encodes it exactly as it does a glTF surface, with the same lighting text.
@@ -109,7 +166,13 @@ export type RenderImplicitSurface = {
     readonly roughness?: number;
     readonly metallic?: number;
   };
-  /** Most `sdf` evaluations in one march along a ray, from 1 to 1024; a hit's normal takes four more. @default 256 */
+  /**
+   * Most steps of one march along a ray, from 1 to 1024, one `sdf` evaluation
+   * each. A crossing's bisections, an unresolved ray's search (see
+   * {@link RenderImplicitMarch}) and a hit's four normal taps come on top.
+   *
+   * @default 256
+   */
   readonly maxSteps?: number;
   /**
    * Fraction of the returned distance each step advances, above 0 and at most
@@ -120,6 +183,8 @@ export type RenderImplicitSurface = {
   readonly stepScale?: number;
   /** A ray stops where `sdf` falls below this, in the surface's units. @default 1e-4 of the bounds diagonal */
   readonly hitDistance?: number;
+  /** Crossings, unresolved rays, relaxation and normals of the march. @default every member's default */
+  readonly march?: RenderImplicitMarch;
   /** Images the source reads, at most {@link renderImplicitMaxImages}. @default [] */
   readonly images?: readonly RenderImplicitImage[];
 };
@@ -141,6 +206,7 @@ const implicitKeys = new Set([
   'maxSteps',
   'stepScale',
   'hitDistance',
+  'march',
   'images',
 ]);
 

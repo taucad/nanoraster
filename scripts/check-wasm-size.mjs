@@ -346,7 +346,14 @@ const sizes = {
 // address-space-aware reserved-name scan, the bounds finiteness check, and
 // the shader's clip, inside-the-solid and ground-occlusion text. Admit
 // exactly the measured deltas.
-const ceilings = { raw: 2_660_925, gzip9: 1_176_390, brotli11: 955_192 };
+// Implicit march options (Rust 1.99.1, Node 22.23.5, 2026-12-17): same-host
+// main c31624c 2,659,639 / 1,181,334 / 958,248 -> 2,671,533 / 1,184,484 /
+// 960,657 (+11,894 / +3,150 / +2,409). The bytes are the `march` request and
+// its validation, the gradient route's two shader parts, and the march's
+// crossing bisection, relaxation fallback and unresolved-ray search in the
+// static implicit shader text. Admit exactly the measured deltas; headroom and
+// compressor allowances are unchanged.
+const ceilings = { raw: 2_672_819, gzip9: 1_179_540, brotli11: 957_601 };
 
 // `raw` is the artifact and is measured exactly on each build; the ceiling
 // covers the measured host variation without a percentage allowance.

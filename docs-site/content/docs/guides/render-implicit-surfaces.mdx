@@ -34,10 +34,26 @@ shades a source without one. The source declares no entry point, binding or
 `nr_` name, and is compiled unmodified ahead of nanoraster's own text, so a
 compiler's line and column are the source's own.
 
-Lower `stepScale` for a function that overestimates distance. A pixel marches
-for colour, ambient occlusion and any section cap, each march up to `maxSteps`
-evaluations plus four for a hit's normal, so a heavy function on a software
-adapter can take seconds per view.
+A pixel marches for colour, ambient occlusion and any section cap, each march
+up to `maxSteps` evaluations plus four for a hit's normal, so a heavy function
+on a software adapter can take seconds per view.
+
+## Tune the march
+
+A function that overestimates distance, such as an approximate ellipsoid or a
+subtracted shape, can step past the surface into a thin wall. The march
+bisects that step back onto the surface (`march.bisections`, 12 by default),
+so thin shells keep their depth in colour and in AO. A step that jumps a whole
+wall finds no crossing: lower `stepScale` for such a function.
+
+```typescript
+const march = { unresolved: 'surface', relaxation: 1.4, normalOffset: 0.02, gradient: true } as const;
+```
+
+`unresolved: 'surface'` draws a ray that runs out of steps as surface instead
+of background. `relaxation` takes longer steps on a distance that never
+overestimates. `gradient` uses the source's `fn gradient(p: vec3f) -> vec4f`
+for normals where its `w` is above 0.5.
 
 ## Read images
 
