@@ -1,3 +1,14 @@
+## 0.13.1 (2026-12-17)
+
+### 🩹 Fixes
+
+- Section caps triangulate with `i_triangle` 0.53, which resolves ([#161](https://github.com/taucad/nanoraster/pull/161))
+  RUSTSEC-2026-0685. Cap geometry and every rendered pixel are unchanged.
+
+### ❤️ Thank You
+
+- Richard Fontein @rifont
+
 ## 0.13.0 (2026-12-17)
 
 ### 🚀 Features
