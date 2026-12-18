@@ -3023,7 +3023,8 @@ impl Renderer {
             submission = Some(state.queue.submit(Some(encoder.finish())));
             targets.push(target);
         }
-        let (sender, receiver) = futures_channel::oneshot::channel();
+        #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
+        let (sender, mut receiver) = futures_channel::oneshot::channel();
         readback
             .slice(..)
             .map_async(wgpu::MapMode::Read, move |result| {
@@ -3038,12 +3039,12 @@ impl Renderer {
                     timeout: None,
                 })
                 .map_err(poll_error)?;
+            #[cfg(not(target_arch = "wasm32"))]
+            self.mapped(receiver.try_recv().ok().flatten())?;
             #[cfg(target_arch = "wasm32")]
             let _ = submission;
-            receiver
-                .await
-                .map_err(|_| RenderError::Gpu("map_async: callback dropped".into()))?
-                .map_err(|error| map_error(error, self.take_uncaptured().err()))?;
+            #[cfg(target_arch = "wasm32")]
+            self.mapped(receiver.await.ok())?;
             let data = readback
                 .slice(..)
                 .get_mapped_range()
@@ -4305,12 +4306,7 @@ impl Renderer {
         // A callback that is missing after the awaited poll is a wgpu contract
         // violation, but not a reason to panic the host process: the wasm
         // sibling maps the same condition to `gpu:`, so this path does too.
-        view.receiver
-            .try_recv()
-            .ok()
-            .flatten()
-            .ok_or(RenderError::Gpu("map_async: callback dropped".into()))?
-            .map_err(|error| map_error(error, self.take_uncaptured().err()))?;
+        self.mapped(view.receiver.try_recv().ok().flatten())?;
         #[cfg(all(feature = "bench", not(target_arch = "wasm32")))]
         if let Some(probe) = &view.probe {
             let mut receipt = probe.read(self.state.queue.get_timestamp_period())?;
@@ -4328,11 +4324,20 @@ impl Renderer {
     /// event loop delivers the map callback while other work proceeds).
     #[cfg(target_arch = "wasm32")]
     async fn finish_view(&self, mut view: InFlightView) -> Result<Rendered, RenderError> {
-        (&mut view.receiver)
-            .await
-            .map_err(|_| RenderError::Gpu("map_async: callback dropped".into()))?
-            .map_err(|error| map_error(error, self.take_uncaptured().err()))?;
+        self.mapped((&mut view.receiver).await.ok())?;
         self.read_back(&view)
+    }
+
+    /// The outcome of a readback's `map_async`, `None` when its callback never
+    /// came: a missing callback is a wgpu contract violation, reported as
+    /// `gpu:` rather than a panic of the host process.
+    fn mapped(
+        &self,
+        received: Option<Result<(), wgpu::BufferAsyncError>>,
+    ) -> Result<(), RenderError> {
+        received
+            .ok_or(RenderError::Gpu("map_async: callback dropped".into()))?
+            .map_err(|error| map_error(error, self.take_uncaptured().err()))
     }
 
     /// Render one plan entry to raw pixels (overlay stamped, no encode).
