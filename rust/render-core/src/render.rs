@@ -2954,6 +2954,10 @@ impl Renderer {
             mapped_at_creation: false,
         });
         let mut submission = None;
+        // Destroyed once read back, whatever the outcome, as the plan's own
+        // targets and readbacks are: a reused browser device would otherwise
+        // hold them until garbage collection.
+        let mut targets = Vec::with_capacity(2);
         // One submission a pass: both share the frame buffer, written between.
         for (pass_index, downward) in [true, false].into_iter().enumerate() {
             let (view, view_projection) = grid.camera(downward);
@@ -3017,6 +3021,7 @@ impl Renderer {
                 extent,
             );
             submission = Some(state.queue.submit(Some(encoder.finish())));
+            targets.push(target);
         }
         let (sender, receiver) = futures_channel::oneshot::channel();
         readback
@@ -3024,28 +3029,33 @@ impl Renderer {
             .map_async(wgpu::MapMode::Read, move |result| {
                 let _ = sender.send(result);
             });
-        #[cfg(not(target_arch = "wasm32"))]
-        state
-            .device
-            .poll(wgpu::PollType::Wait {
-                submission_index: submission,
-                timeout: None,
-            })
-            .map_err(poll_error)?;
-        #[cfg(target_arch = "wasm32")]
-        let _ = submission;
-        receiver
-            .await
-            .map_err(|_| RenderError::Gpu("map_async: callback dropped".into()))?
-            .map_err(|error| map_error(error, self.take_uncaptured().err()))?;
-        let hits: Vec<[f32; 4]> = {
+        let hits = async {
+            #[cfg(not(target_arch = "wasm32"))]
+            state
+                .device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: submission,
+                    timeout: None,
+                })
+                .map_err(poll_error)?;
+            #[cfg(target_arch = "wasm32")]
+            let _ = submission;
+            receiver
+                .await
+                .map_err(|_| RenderError::Gpu("map_async: callback dropped".into()))?
+                .map_err(|error| map_error(error, self.take_uncaptured().err()))?;
             let data = readback
                 .slice(..)
                 .get_mapped_range()
                 .map_err(mapped_range_error)?;
-            bytemuck::pod_collect_to_vec(&data)
-        };
-        readback.unmap();
+            Ok::<Vec<[f32; 4]>, RenderError>(bytemuck::pod_collect_to_vec(&data))
+        }
+        .await;
+        for target in targets {
+            target.destroy();
+        }
+        readback.destroy();
+        let hits = hits?;
         self.take_uncaptured()?;
         let cells = (side * side) as usize;
         Ok(grid.caster(&hits[..cells], &hits[cells..]))
