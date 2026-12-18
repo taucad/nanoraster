@@ -2878,38 +2878,29 @@ impl Renderer {
         index
     }
 
-    /// Trace the ground caster of `scene`'s implicit surface for `views`
-    /// (`ground_trace.rs`), or `None` when it is no implicit surface, no view
-    /// draws a ground with surfaces, or no vertical ray finds the surface.
+    /// Trace the ground caster of `scene`'s implicit `surface` for `views`
+    /// (`ground_trace.rs`), or `None` when no view draws a ground with
+    /// surfaces, the box has no footprint, or no vertical ray finds the surface.
     /// `prepare_implicit` has compiled the surface's pipelines.
     pub(crate) async fn trace_field_ground(
         &mut self,
+        surface: &crate::implicit::ImplicitSurface,
         scene: &glb::Scene,
         views: &[&RenderOptions],
     ) -> Result<Option<crate::ground::Caster>, RenderError> {
-        let Some(surface) = scene.implicit.as_ref() else {
-            return Ok(None);
-        };
-        let Some(ground) = views
+        let Some(grid) = views
             .iter()
             .find(|options| options.surfaces && options.ground.is_some())
             .and_then(|options| options.ground.as_ref())
+            .and_then(|ground| {
+                crate::ground_trace::Grid::of(scene, crate::ground::Basis::of(ground))
+            })
         else {
             return Ok(None);
         };
-        let Some(grid) = crate::ground_trace::Grid::of(scene, crate::ground::Basis::of(ground))
-        else {
-            return Ok(None);
-        };
-        let (Some(instance), Some(primitive)) = (
-            scene.instances.first(),
-            scene
-                .meshes
-                .first()
-                .and_then(|mesh| mesh.primitives.first()),
-        ) else {
-            return Ok(None);
-        };
+        // `Grid::of` found the surface's one instance and its box.
+        let instance = &scene.instances[0];
+        let primitive = &scene.meshes[instance.mesh_index].primitives[0];
         self.take_uncaptured()?;
         let index = self.implicit_pipelines_for(surface, false);
         let state = &mut self.state;
@@ -3034,13 +3025,13 @@ impl Renderer {
                 let _ = sender.send(result);
             });
         #[cfg(not(target_arch = "wasm32"))]
-        if let Err(error) = state.device.poll(wgpu::PollType::Wait {
-            submission_index: submission,
-            timeout: None,
-        }) {
-            self.take_uncaptured()?;
-            return Err(poll_error(error));
-        }
+        state
+            .device
+            .poll(wgpu::PollType::Wait {
+                submission_index: submission,
+                timeout: None,
+            })
+            .map_err(poll_error)?;
         #[cfg(target_arch = "wasm32")]
         let _ = submission;
         receiver

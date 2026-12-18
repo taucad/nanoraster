@@ -1162,7 +1162,10 @@ async fn run_plan(
     if let Some(surface) = scene.parsed.implicit.clone() {
         renderer.prepare_implicit(&surface).await?;
         let views: Vec<&RenderOptions> = plan.iter().map(|entry| &entry.options).collect();
-        if let Some(field) = renderer.trace_field_ground(&scene.parsed, &views).await? {
+        if let Some(field) = renderer
+            .trace_field_ground(&surface, &scene.parsed, &views)
+            .await?
+        {
             presentation.ground =
                 ground::GroundPlan::with_field(&scene.parsed, views, Some(&field));
         }
@@ -1392,7 +1395,7 @@ pub async fn render_rgba(glb: &[u8], options: &RenderOptions) -> Result<Rendered
         if let Some(surface) = scene.parsed.implicit.clone() {
             renderer.prepare_implicit(&surface).await?;
             if let Some(field) = renderer
-                .trace_field_ground(&scene.parsed, &[&entry.options])
+                .trace_field_ground(&surface, &scene.parsed, &[&entry.options])
                 .await?
             {
                 presentation.ground =

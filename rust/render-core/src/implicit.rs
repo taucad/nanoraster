@@ -1634,6 +1634,18 @@ fn material(p: vec3f) -> Paint {
         let rendered = pollster::block_on(crate::render_rgba(&surface(PAINTED, ""), &options))
             .expect("pixels");
         assert_eq!(pixel(&rendered.rgba, 32, 32)[3], 255);
+        // With a ground, the single-view path traces the same shadow as a plan.
+        let grounded = FRAME.replace(r#""format":"raw","#, r#""format":"raw","ground":true,"#);
+        let (options, _) = crate::RenderRequest::from_json(&grounded)
+            .and_then(|request| request.resolve())
+            .expect("options");
+        let rendered = pollster::block_on(crate::render_rgba(&surface(PAINTED, ""), &options))
+            .expect("pixels");
+        let mut renderer =
+            pollster::block_on(crate::Renderer::new(wgpu::PowerPreference::HighPerformance))
+                .expect("adapter");
+        let planned = render(&mut renderer, &surface(PAINTED, ""), &grounded).expect("plan");
+        assert_eq!(rendered.rgba, planned);
     }
 
     #[test]

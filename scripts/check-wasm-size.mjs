@@ -359,7 +359,12 @@ const sizes = {
 // overlay and triangulation code is smaller but compresses less well. Raw
 // shrank and keeps its ceiling; admit exactly the measured compressed growth.
 // Headroom and compressor allowances are unchanged.
-const ceilings = { raw: 2_672_819, gzip9: 1_182_977, brotli11: 961_785 };
+// Implicit-surface ground trace (2026-12-18): main 3af5e41 2,645,274 /
+// 1,187,931 / 964,761 -> 2,661,942 / 1,197,008 / 970,256 (+16,668 / +9,077 /
+// +5,495) on CI's host. The bytes are the heightfield grid, its caster and the
+// trace's two passes and readback. Raw stays under its ceiling; admit exactly
+// the measured compressed growth.
+const ceilings = { raw: 2_672_819, gzip9: 1_192_054, brotli11: 967_280 };
 
 // `raw` is the artifact and is measured exactly on each build; the ceiling
 // covers the measured host variation without a percentage allowance.

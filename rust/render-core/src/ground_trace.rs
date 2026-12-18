@@ -192,6 +192,17 @@ mod tests {
     }
 
     #[test]
+    fn a_box_with_no_footprint_has_no_grid() {
+        let mut scene = crate::implicit::ImplicitSurface::parse_scene(
+            br#"{"implicit":{"wgsl":"fn sdf(p: vec3f) -> f32 { return length(p) - 0.5; }","bounds":{"min":[-1,-1,-1],"max":[1,1,1]}}}"#,
+        )
+        .expect("valid");
+        assert!(Grid::of(&scene, z_up()).is_some());
+        scene.instances[0].model = Mat4::from_scale(glam::Vec3::new(0.0, 1.0, 1.0));
+        assert!(Grid::of(&scene, z_up()).is_none());
+    }
+
+    #[test]
     fn each_pixel_centre_is_a_cell_centre_in_both_passes() {
         let grid = grid();
         for downward in [true, false] {
@@ -222,20 +233,28 @@ mod tests {
                 let x = -1.0 + step * (f64::from(column) + 0.5);
                 let y = -1.0 + step * (f64::from(row) + 0.5);
                 let inside = x * x + y * y < 0.25;
-                let hit = |z: f64| [x as f32, y as f32, z as f32, f32::from(u8::from(inside))];
-                above.push(hit(1.5));
-                below.push(hit(0.5));
+                // A grazing ring only the top-down rays find.
+                let rim = !inside && x * x + y * y < 0.3;
+                let hit = |z: f64, found: bool| {
+                    [x as f32, y as f32, z as f32, f32::from(u8::from(found))]
+                };
+                above.push(hit(1.5, inside || rim));
+                below.push(hit(0.5, inside));
             }
         }
         let caster = grid.caster(&above, &below).expect("caster");
         let (min, max) = caster.bounds();
         assert!((min[2] - 0.5).abs() < 1e-6 && (max[2] - 1.5).abs() < 1e-6);
-        // Round: no vertex outside the disc, unlike the box's square.
+        // Round: no vertex outside the rim, unlike the box's square, and the
+        // rim is a span of no height at the top.
         for point in caster.positions.as_chunks::<3>().0 {
             let radius = f64::from(point[0]).hypot(f64::from(point[1]));
-            assert!(radius < 0.5, "{radius}");
+            assert!(radius < 0.3_f64.sqrt(), "{radius}");
+            if radius > 0.5 {
+                assert_eq!(point[2], 1.5);
+            }
         }
-        assert!(max[0] > 0.45 && min[0] < -0.45);
+        assert!(max[0] > 0.5 && min[0] < -0.5);
         // Every miss is no caster.
         let empty: Vec<[f32; 4]> = above
             .iter()
