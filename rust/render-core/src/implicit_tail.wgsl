@@ -379,6 +379,18 @@ fn nr_fs_implicit_ao_depth(in: nr_BoxOut) -> nr_AoDepthOut {
     return nr_AoDepthOut(at.view_position.z, nr_encode_ao_normal(at.view_normal), at.depth);
 }
 
+// The ground trace (`ground_trace.rs`): the box drawn orthographically along
+// the floor's up axis, one fragment per floor cell, each a vertical ray with
+// the picture's own march. The hit's world position and 1, or zero for a
+// proven miss; an unresolved ray is surface, as the picture draws it.
+@fragment
+fn nr_fs_implicit_ground(in: nr_BoxOut) -> @location(0) vec4<f32> {
+    let hit = nr_trace(in.local_position);
+    if (!hit.hit) { return vec4<f32>(0.0); }
+    let world = nr_implicit.local_to_world * vec4<f32>(hit.position, 1.0);
+    return vec4<f32>(world.xyz / world.w, 1.0);
+}
+
 // `material_colors` of `section.rs`: the cap's fill is the surface colour 20
 // sRGB steps lighter, its stripes 35 steps darker.
 fn nr_srgb_step(linear: vec3<f32>, delta: f32) -> vec3<f32> {

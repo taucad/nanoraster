@@ -2878,6 +2878,188 @@ impl Renderer {
         index
     }
 
+    /// Trace the ground caster of `scene`'s implicit surface for `views`
+    /// (`ground_trace.rs`), or `None` when it is no implicit surface, no view
+    /// draws a ground with surfaces, or no vertical ray finds the surface.
+    /// `prepare_implicit` has compiled the surface's pipelines.
+    pub(crate) async fn trace_field_ground(
+        &mut self,
+        scene: &glb::Scene,
+        views: &[&RenderOptions],
+    ) -> Result<Option<crate::ground::Caster>, RenderError> {
+        let Some(surface) = scene.implicit.as_ref() else {
+            return Ok(None);
+        };
+        let Some(ground) = views
+            .iter()
+            .find(|options| options.surfaces && options.ground.is_some())
+            .and_then(|options| options.ground.as_ref())
+        else {
+            return Ok(None);
+        };
+        let Some(grid) = crate::ground_trace::Grid::of(scene, crate::ground::Basis::of(ground))
+        else {
+            return Ok(None);
+        };
+        let (Some(instance), Some(primitive)) = (
+            scene.instances.first(),
+            scene
+                .meshes
+                .first()
+                .and_then(|mesh| mesh.primitives.first()),
+        ) else {
+            return Ok(None);
+        };
+        self.take_uncaptured()?;
+        let index = self.implicit_pipelines_for(surface, false);
+        let state = &mut self.state;
+        state.implicit_pipelines[index]
+            .1
+            .ensure_ground(&state.device, &state.implicit_pipeline_layout);
+        let state = &self.state;
+        let device = &state.device;
+        let pipeline = state.implicit_pipelines[index]
+            .1
+            .ground
+            .as_ref()
+            .expect("ground pipeline ensured");
+        let implicit = surface.bind_group(device, &state.queue, &state.implicit_layout);
+        let mut object = [0.0f32; 32];
+        object[..16].copy_from_slice(&instance.model.to_cols_array());
+        object[16..].copy_from_slice(&instance.normal_matrix.to_cols_array());
+        let object = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("ground trace object"),
+            contents: bytemuck::cast_slice(&object),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let object = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("ground trace object"),
+            layout: &state.object_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: object.as_entire_binding(),
+            }],
+        });
+        let positions = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("ground trace box"),
+            contents: bytemuck::cast_slice(&primitive.positions),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        let indices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("ground trace box indices"),
+            contents: bytemuck::cast_slice(&primitive.indices),
+            usage: wgpu::BufferUsages::INDEX,
+        });
+        let side = crate::ground_trace::RESOLUTION;
+        let extent = wgpu::Extent3d {
+            width: side,
+            height: side,
+            depth_or_array_layers: 1,
+        };
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ground trace readback"),
+            size: 2 * u64::from(crate::ground_trace::ROW_BYTES) * u64::from(side),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut submission = None;
+        // One submission a pass: both share the frame buffer, written between.
+        for (pass_index, downward) in [true, false].into_iter().enumerate() {
+            let (view, view_projection) = grid.camera(downward);
+            let mut frame = [0f32; FRAME_FLOATS];
+            frame[..16].copy_from_slice(&view_projection.to_cols_array());
+            frame[16..32].copy_from_slice(&view.to_cols_array());
+            frame[32..36].copy_from_slice(&[side as f32, side as f32, 1.0, 0.0]);
+            // No section plane, surfaces unclipped, orthographic rays.
+            frame[FRAME_SECTION_TAIL + 3] = f32::from_bits(1);
+            state
+                .queue
+                .write_buffer(&state.frame_buffer, 0, bytemuck::cast_slice(&frame));
+            let target = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("ground trace"),
+                size: extent,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: crate::ground_trace::FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let target_view = target.create_view(&wgpu::TextureViewDescriptor::default());
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("ground trace"),
+            });
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("ground trace"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &target_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    ..Default::default()
+                });
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, &state.room_frame, &[]);
+                pass.set_bind_group(1, &implicit, &[]);
+                pass.set_bind_group(2, &object, &[]);
+                pass.set_vertex_buffer(0, positions.slice(..));
+                pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..primitive.indices.len() as u32, 0, 0..1);
+            }
+            encoder.copy_texture_to_buffer(
+                target.as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &readback,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: pass_index as u64
+                            * u64::from(crate::ground_trace::ROW_BYTES)
+                            * u64::from(side),
+                        bytes_per_row: Some(crate::ground_trace::ROW_BYTES),
+                        rows_per_image: Some(side),
+                    },
+                },
+                extent,
+            );
+            submission = Some(state.queue.submit(Some(encoder.finish())));
+        }
+        let (sender, receiver) = futures_channel::oneshot::channel();
+        readback
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |result| {
+                let _ = sender.send(result);
+            });
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Err(error) = state.device.poll(wgpu::PollType::Wait {
+            submission_index: submission,
+            timeout: None,
+        }) {
+            self.take_uncaptured()?;
+            return Err(poll_error(error));
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = submission;
+        receiver
+            .await
+            .map_err(|_| RenderError::Gpu("map_async: callback dropped".into()))?
+            .map_err(|error| map_error(error, self.take_uncaptured().err()))?;
+        let hits: Vec<[f32; 4]> = {
+            let data = readback
+                .slice(..)
+                .get_mapped_range()
+                .map_err(mapped_range_error)?;
+            bytemuck::pod_collect_to_vec(&data)
+        };
+        readback.unmap();
+        self.take_uncaptured()?;
+        let cells = (side * side) as usize;
+        Ok(grid.caster(&hits[..cells], &hits[cells..]))
+    }
+
     fn ensure_ao_pipelines(&mut self, texture_mask: u32) {
         if self
             .state
@@ -10023,19 +10205,19 @@ mod tests {
                 })
                 .collect()
         };
-        let plain = crate::ground::merge(&cube_scene(), &options);
+        let plain = crate::ground::merge(&cube_scene(), &options, None);
         let mut mirrored = cube_scene();
         mirrored.instances[0].model = Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0));
         assert_eq!(
-            outward(&crate::ground::merge(&mirrored, &options)),
+            outward(&crate::ground::merge(&mirrored, &options, None)),
             outward(&plain)
         );
         let mut flat = cube_scene();
         flat.instances[0].model = Mat4::from_scale(Vec3::ZERO);
-        assert!(crate::ground::prepare(&flat, &options).is_none());
+        assert!(crate::ground::prepare(&flat, &options, None).is_none());
 
         let scene = cube_scene();
-        let bake = crate::ground::prepare(&scene, &options).expect("bake");
+        let bake = crate::ground::prepare(&scene, &options, None).expect("bake");
         let ground = crate::GroundOptions::default();
         let centre = Vec3::from(bake.frame.center_point(&bake.basis).map(|v| v as f32));
         let up = Vec3::from(bake.basis.up.map(|v| v as f32));

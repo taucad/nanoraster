@@ -18,6 +18,7 @@ mod encode;
 mod glb;
 mod ground;
 mod ground_bake;
+mod ground_trace;
 mod implicit;
 mod lighting;
 mod material;
@@ -1160,6 +1161,11 @@ async fn run_plan(
     let cap_build = clock(now) - cap_started;
     if let Some(surface) = scene.parsed.implicit.clone() {
         renderer.prepare_implicit(&surface).await?;
+        let views: Vec<&RenderOptions> = plan.iter().map(|entry| &entry.options).collect();
+        if let Some(field) = renderer.trace_field_ground(&scene.parsed, &views).await? {
+            presentation.ground =
+                ground::GroundPlan::with_field(&scene.parsed, views, Some(&field));
+        }
     }
     let upload_started = clock(now);
     let buffers = renderer.ensure_uploaded(&mut scene)?;
@@ -1382,9 +1388,16 @@ pub async fn render_rgba(glb: &[u8], options: &RenderOptions) -> Result<Rendered
     let mut renderer = Renderer::new(wgpu::PowerPreference::HighPerformance).await?;
     let mut scene = render::Scene::new(parsed);
     let result = async {
-        let presentation = renderer.prepare_presentation(&scene.parsed, &entry.options)?;
+        let mut presentation = renderer.prepare_presentation(&scene.parsed, &entry.options)?;
         if let Some(surface) = scene.parsed.implicit.clone() {
             renderer.prepare_implicit(&surface).await?;
+            if let Some(field) = renderer
+                .trace_field_ground(&scene.parsed, &[&entry.options])
+                .await?
+            {
+                presentation.ground =
+                    ground::GroundPlan::with_field(&scene.parsed, [&entry.options], Some(&field));
+            }
         }
         let buffers = renderer.ensure_uploaded(&mut scene)?;
         renderer
