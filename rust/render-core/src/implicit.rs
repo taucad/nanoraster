@@ -5,8 +5,9 @@
 //! then lit, occluded, tone-mapped and encoded exactly like a mesh, and a
 //! section plane that opens it draws a cap in the surface's colour.
 //!
-//! One surface per scene, opaque; ground shadow, edge lines and emitters do
-//! not apply to it.
+//! One surface per scene, opaque; edge lines and emitters do not apply to it.
+//! It casts the ground shadow from a heightfield of vertical rays
+//! (`ground_trace.rs`), never from its box.
 
 use std::hash::{Hash, Hasher};
 
@@ -809,6 +810,8 @@ pub(crate) struct ImplicitPipelines {
     pub(crate) surface: wgpu::RenderPipeline,
     pub(crate) ao_depth: wgpu::RenderPipeline,
     pub(crate) cap: Option<wgpu::RenderPipeline>,
+    /// The ground trace (`ground_trace.rs`), built for the first ground.
+    pub(crate) ground: Option<wgpu::RenderPipeline>,
 }
 
 /// Formats and states of the targets the implicit pipelines draw into.
@@ -855,7 +858,7 @@ fn pipeline(
     label: &str,
     entry: &str,
     targets: &[Option<wgpu::ColorTargetState>],
-    depth: wgpu::DepthStencilState,
+    depth: Option<wgpu::DepthStencilState>,
 ) -> wgpu::RenderPipeline {
     let Stage {
         device,
@@ -900,7 +903,7 @@ fn pipeline(
             cull_mode: Some(wgpu::Face::Front),
             ..Default::default()
         },
-        depth_stencil: Some(depth),
+        depth_stencil: depth,
         multisample: wgpu::MultisampleState::default(),
         multiview_mask: None,
         cache: None,
@@ -942,7 +945,7 @@ impl ImplicitPipelines {
                 blend: None,
                 write_mask: wgpu::ColorWrites::ALL,
             })],
-            depth.clone(),
+            Some(depth.clone()),
         );
         let ao_depth = pipeline(
             &stage,
@@ -960,7 +963,7 @@ impl ImplicitPipelines {
                     write_mask: wgpu::ColorWrites::ALL,
                 }),
             ],
-            depth,
+            Some(depth),
         );
         Self {
             module,
@@ -968,6 +971,7 @@ impl ImplicitPipelines {
             surface: surface_pipeline,
             ao_depth,
             cap: None,
+            ground: None,
         }
     }
 
@@ -997,13 +1001,38 @@ impl ImplicitPipelines {
                 blend: Some(wgpu::BlendState::ALPHA_BLENDING),
                 write_mask: wgpu::ColorWrites::ALL,
             })],
-            wgpu::DepthStencilState {
+            Some(wgpu::DepthStencilState {
                 format: targets.depth,
                 depth_write_enabled: Some(true),
                 depth_compare: Some(wgpu::CompareFunction::LessEqual),
                 stencil: wgpu::StencilState::default(),
                 bias: wgpu::DepthBiasState::default(),
-            },
+            }),
+        ));
+    }
+
+    /// Compile the ground trace's pipeline once, on the first view with a
+    /// ground: each fragment writes its ray's hit, with no depth test.
+    pub(crate) fn ensure_ground(&mut self, device: &wgpu::Device, layout: &wgpu::PipelineLayout) {
+        if self.ground.is_some() {
+            return;
+        }
+        let stage = Stage {
+            device,
+            layout,
+            module: &self.module,
+            constants: &self.constants,
+        };
+        self.ground = Some(pipeline(
+            &stage,
+            "implicit ground trace",
+            "nr_fs_implicit_ground",
+            &[Some(wgpu::ColorTargetState {
+                format: crate::ground_trace::FORMAT,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            None,
         ));
     }
 }
@@ -1516,6 +1545,55 @@ fn material(p: vec3f) -> Paint {
     }
 
     #[test]
+    fn the_ground_shadow_is_the_surfaces_not_its_boxs() {
+        let mut renderer =
+            pollster::block_on(crate::Renderer::new(wgpu::PowerPreference::HighPerformance))
+                .expect("adapter");
+        // A small ball standing on the floor in a box 16 times as wide.
+        let ball = source(&format!(
+            r#"{{"wgsl":{},"bounds":{{"min":[-2,0,-2],"max":[2,4,2]}}}}"#,
+            serde_json::to_string(
+                "fn sdf(p: vec3f) -> f32 { return length(p - vec3f(0.0, 0.25, 0.0)) - 0.25; }"
+            )
+            .unwrap()
+        ));
+        // From above, 6 units across 64 pixels, on white.
+        let mut from_above = |ground: &str| {
+            render(
+                &mut renderer,
+                &ball,
+                &format!(
+                    r#"{{"format":"raw","width":64,"height":64,"background":[1,1,1,1],"ground":{ground},"camera":{{"framing":"fixed","position":[0,10,0],"target":[0,0,0],"up":[0,0,-1],"projection":{{"kind":"orthographic","verticalSpan":6}}}}}}"#
+                ),
+            )
+            .expect("ground")
+        };
+        let bare = from_above("false");
+        let grounded = from_above("true");
+        let (mut shadowed, mut farthest) = (0, 0.0f32);
+        for (index, (bare, grounded)) in bare.chunks(4).zip(grounded.chunks(4)).enumerate() {
+            if bare[3] == 255
+                && bare[..3] == [255, 255, 255]
+                && u16::from(grounded[1]) + 8 < u16::from(bare[1])
+            {
+                shadowed += 1;
+                let (x, y) = (
+                    (index % 64) as f32 + 0.5 - 32.0,
+                    (index / 64) as f32 + 0.5 - 32.0,
+                );
+                farthest = farthest.max(x.hypot(y) * 6.0 / 64.0);
+            }
+        }
+        // The ball's shadow lies round it; the box's would reach 2 units and
+        // more, to its corners.
+        assert!(shadowed > 20, "{shadowed} pixels in shadow");
+        assert!(
+            farthest < 1.2,
+            "shadow reaches {farthest} units from the ball"
+        );
+    }
+
+    #[test]
     fn ground_occlusion_darkens_the_surface_near_its_floor() {
         let mut renderer =
             pollster::block_on(crate::Renderer::new(wgpu::PowerPreference::HighPerformance))
@@ -1556,6 +1634,18 @@ fn material(p: vec3f) -> Paint {
         let rendered = pollster::block_on(crate::render_rgba(&surface(PAINTED, ""), &options))
             .expect("pixels");
         assert_eq!(pixel(&rendered.rgba, 32, 32)[3], 255);
+        // With a ground, the single-view path traces the same shadow as a plan.
+        let grounded = FRAME.replace(r#""format":"raw","#, r#""format":"raw","ground":true,"#);
+        let (options, _) = crate::RenderRequest::from_json(&grounded)
+            .and_then(|request| request.resolve())
+            .expect("options");
+        let rendered = pollster::block_on(crate::render_rgba(&surface(PAINTED, ""), &options))
+            .expect("pixels");
+        let mut renderer =
+            pollster::block_on(crate::Renderer::new(wgpu::PowerPreference::HighPerformance))
+                .expect("adapter");
+        let planned = render(&mut renderer, &surface(PAINTED, ""), &grounded).expect("plan");
+        assert_eq!(rendered.rgba, planned);
     }
 
     #[test]

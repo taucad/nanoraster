@@ -263,8 +263,10 @@ impl Caster {
 /// Every visible surface that casts, merged into one world-space caster, as
 /// the viewer's `collectGroundCasters` and `mergeGroundCasters` do: glTF
 /// `BLEND` surfaces below half opacity cast nothing, and mirrored transforms
-/// keep their outward winding.
-pub(crate) fn merge(scene: &glb::Scene, options: &RenderOptions) -> Caster {
+/// keep their outward winding. An implicit surface's box is only a bound: the
+/// surface casts `field`, its traced heightfield ([`heightfield_caster`]), or
+/// nothing while it has none.
+pub(crate) fn merge(scene: &glb::Scene, options: &RenderOptions, field: Option<&Caster>) -> Caster {
     let mut caster = Caster::default();
     if !options.surfaces {
         return caster;
@@ -284,6 +286,13 @@ pub(crate) fn merge(scene: &glb::Scene, options: &RenderOptions) -> Caster {
                     primitive.source_index,
                 )
             {
+                continue;
+            }
+            if scene.implicit.is_some() {
+                if let Some(field) = field {
+                    caster.positions.extend_from_slice(&field.positions);
+                    caster.indices.extend_from_slice(&field.indices);
+                }
                 continue;
             }
             let offset = (caster.positions.len() / 3) as u32;
@@ -306,6 +315,112 @@ pub(crate) fn merge(scene: &glb::Scene, options: &RenderOptions) -> Caster {
                 caster
                     .indices
                     .extend([offset + triangle[0], offset + b, offset + c]);
+            }
+        }
+    }
+    caster
+}
+
+/// A solid sampled as one span per floor cell (the viewer's
+/// `GroundHeightfield`): the heights along `up` of its highest and lowest
+/// surface over the cell's centre, `NaN` where the cell's vertical line misses
+/// it. Cell `(column, row)` is at index `row * columns + column`, its centre at
+/// `origin + column × step[0] across + row × step[1] along`.
+pub(crate) struct Heightfield<'a> {
+    pub(crate) basis: &'a Basis,
+    pub(crate) origin: [f64; 2],
+    pub(crate) step: [f64; 2],
+    pub(crate) columns: usize,
+    pub(crate) rows: usize,
+    pub(crate) top: &'a [f32],
+    pub(crate) bottom: &'a [f32],
+}
+
+/// Close a heightfield into a caster, as the viewer's `createHeightfieldCaster`
+/// does: its top and bottom surfaces over every square of four solid cell
+/// centres, and a wall between them along the outline, all wound outward. A
+/// shadow is the projection of a solid's boundary, so the closed spans cast
+/// the solid's shadow, up to an overhang that a span fills in and half a cell
+/// along the outline.
+pub(crate) fn heightfield_caster(field: &Heightfield<'_>) -> Caster {
+    let Heightfield {
+        basis,
+        origin,
+        step,
+        columns,
+        rows,
+        top,
+        bottom,
+    } = *field;
+    let solid = |column: isize, row: isize| {
+        column >= 0
+            && row >= 0
+            && (column as usize) < columns
+            && (row as usize) < rows
+            && !top[row as usize * columns + column as usize].is_nan()
+    };
+    let square = |column: isize, row: isize| {
+        solid(column, row)
+            && solid(column + 1, row)
+            && solid(column, row + 1)
+            && solid(column + 1, row + 1)
+    };
+    let mut caster = Caster::default();
+    let mut vertex_of = vec![u32::MAX; columns * rows];
+    let mut push = |column: usize, row: usize, level: f32| {
+        let across = origin[0] + column as f64 * step[0];
+        let along = origin[1] + row as f64 * step[1];
+        for axis in 0..3 {
+            caster.positions.push(
+                (basis.across[axis] * across
+                    + basis.along[axis] * along
+                    + basis.up[axis] * f64::from(level)) as f32,
+            );
+        }
+    };
+    // Each solid cell is two vertices: its top at 2k and its bottom at 2k + 1.
+    let mut count = 0u32;
+    for row in 0..rows {
+        for column in 0..columns {
+            let cell = row * columns + column;
+            if top[cell].is_nan() {
+                continue;
+            }
+            vertex_of[cell] = count;
+            count += 1;
+            push(column, row, top[cell]);
+            push(column, row, bottom[cell]);
+        }
+    }
+    let top_of =
+        |column: isize, row: isize| 2 * vertex_of[row as usize * columns + column as usize];
+    // The square's corners counter-clockwise seen from above
+    // (`across` × `along` = `up`), each edge with the square across it.
+    const CORNERS: [(isize, isize); 4] = [(0, 0), (1, 0), (1, 1), (0, 1)];
+    const NEIGHBOURS: [(isize, isize); 4] = [(0, -1), (1, 0), (0, 1), (-1, 0)];
+    for row in 0..rows.saturating_sub(1) as isize {
+        for column in 0..columns.saturating_sub(1) as isize {
+            if !square(column, row) {
+                continue;
+            }
+            let [a, b, c, d] = CORNERS.map(|(x, y)| top_of(column + x, row + y));
+            caster.indices.extend([a, b, c, a, c, d]);
+            caster
+                .indices
+                .extend([a + 1, c + 1, b + 1, a + 1, d + 1, c + 1]);
+            for (edge, (x, y)) in NEIGHBOURS.into_iter().enumerate() {
+                if square(column + x, row + y) {
+                    continue;
+                }
+                // A wall down the outline edge from one corner to the next,
+                // its outside on the right going round.
+                let (from_x, from_y) = CORNERS[edge];
+                let (to_x, to_y) = CORNERS[(edge + 1) % 4];
+                let from = top_of(column + from_x, row + from_y);
+                let to = top_of(column + to_x, row + to_y);
+                caster
+                    .indices
+                    .extend([from, from + 1, to + 1, from, to + 1, to]);
             }
         }
     }
@@ -425,10 +540,14 @@ pub(crate) struct GroundBake {
 static NEXT_BAKE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Prepare the ground of one view's visible set, or `None` when nothing casts.
-pub(crate) fn prepare(scene: &glb::Scene, options: &RenderOptions) -> Option<GroundBake> {
+pub(crate) fn prepare(
+    scene: &glb::Scene,
+    options: &RenderOptions,
+    field: Option<&Caster>,
+) -> Option<GroundBake> {
     let ground = options.ground.as_ref()?;
     let basis = Basis::of(ground);
-    let merged = merge(scene, options);
+    let merged = merge(scene, options, field);
     if merged.triangles() == 0 {
         return None;
     }
@@ -460,10 +579,19 @@ impl GroundPlan {
         scene: &glb::Scene,
         views: impl IntoIterator<Item = &'a RenderOptions>,
     ) -> Self {
+        Self::with_field(scene, views, None)
+    }
+
+    /// [`Self::new`] for a scene whose implicit surface casts `field`.
+    pub(crate) fn with_field<'a>(
+        scene: &glb::Scene,
+        views: impl IntoIterator<Item = &'a RenderOptions>,
+        field: Option<&Caster>,
+    ) -> Self {
         let mut plan = Self::default();
         for options in views {
             if options.ground.is_some() && plan.find(options).is_none() {
-                plan.bakes.push(prepare(scene, options).or_else(|| {
+                plan.bakes.push(prepare(scene, options, field).or_else(|| {
                     // Nothing casts: remember the set, so it is not merged again.
                     Some(GroundBake {
                         id: u64::MAX,
