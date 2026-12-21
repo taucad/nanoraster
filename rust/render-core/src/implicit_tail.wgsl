@@ -49,6 +49,9 @@ fn nr_normal(p: vec3<f32>, offset: f32) -> vec3<f32> {
 // Uniform samples an unresolved ray takes over the rest of its interval.
 const nr_SEARCH_SAMPLES: u32 = 24u;
 
+// Share of the safe radius a ray steps once `sdf` overstated its distance.
+const nr_HELD_SHARE: f32 = 0.5;
+
 // Sphere-trace the ray that leaves the box at `exit`, from where it enters.
 // With surfaces clipped, the ray marches only through the part every section
 // plane keeps (as `fs_mesh` discards the rest), so it sees past a cut.
@@ -59,7 +62,11 @@ const nr_SEARCH_SAMPLES: u32 = 24u;
 // its solid end, on the surface, instead of shading the point it landed on.
 // With `relaxation` above 1 a step goes that many safe radii while the safe
 // spheres at its two ends overlap; where they do not, the march returns to
-// the safe step and relaxes no more (Keinert et al. 2014). A ray that runs out
+// the safe step and relaxes no more (Keinert et al. 2014). A safe radius that
+// grew by more than the ray travelled since the last sample is no distance (a
+// scaled ellipsoid near its centre returns one): it is held to that growth, and
+// the ray relaxes no more and steps `nr_HELD_SHARE` of its radius from there
+// on, so it does not step over a thin wall. A ray that runs out
 // of steps has proved only the space behind it empty: by `unresolved` it is
 // background, or it samples the rest of its interval `nr_SEARCH_SAMPLES` times,
 // bisects the first sign change and otherwise takes its closest approach, as
@@ -121,6 +128,9 @@ fn nr_trace(exit: vec3<f32>) -> nr_Hit {
         var r_prev = 0.0;
         var omega = nr_implicit.relaxation;
         var relaxed = false;
+        // The last safe radius as sampled, and the share of it a step takes.
+        var r_held = 3.0e37;
+        var share = 1.0;
         // The bracket [low, high] being halved, and the halvings left.
         var refine = 0u;
         var low = 0.0;
@@ -213,8 +223,16 @@ fn nr_trace(exit: vec3<f32>) -> nr_Hit {
                 close_ratio = ratio;
                 close_t = t;
             }
+            var radius = distance * nr_implicit.step_scale;
+            let r_most = r_held + (t - t_prev);
+            if (radius > r_most * 1.001 + nr_implicit.hit_distance) {
+                radius = r_most;
+                share = nr_HELD_SHARE;
+                omega = 1.0;
+            }
+            r_held = radius;
             t_prev = t;
-            r_prev = distance * nr_implicit.step_scale;
+            r_prev = radius * share;
             relaxed = omega > 1.0 && !inside;
             t += r_prev * select(1.0, omega, relaxed);
             if (t > t_max) {
