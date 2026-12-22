@@ -210,7 +210,12 @@ test.each([
   const view = { ...intoTheScoop, ...ao };
   const reference = await renderImage({ implicit: { ...shell, stepScale: 0.1, maxSteps: 1024 } }, view);
   const bisected = await renderImage({ implicit: shell }, view);
-  const landed = await renderImage({ implicit: { ...shell, march: { bisections: 0 } } }, view);
+  // Relaxed, as a host marches: its longer first step still lands deep in the
+  // wall, where the march holds the later steps of an overstated distance short.
+  const landed = await renderImage(
+    { implicit: { ...shell, march: { bisections: 0, relaxation: 1.4 } } },
+    view,
+  );
   expect(insideTheWall(reference)).toBe(0);
   expect(insideTheWall(bisected)).toBe(0);
   expect(insideTheWall(landed)).toBeGreaterThan(50);

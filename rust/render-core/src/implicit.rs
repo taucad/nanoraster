@@ -1754,6 +1754,57 @@ fn material(p: vec3f) -> Paint {
     }
 
     #[test]
+    fn a_step_does_not_clear_a_thin_wall_on_an_overstated_distance() {
+        let mut renderer =
+            pollster::block_on(crate::Renderer::new(wgpu::PowerPreference::HighPerformance))
+                .expect("adapter");
+        // Into the scoop's long axis, where the scoop returns up to six times
+        // its distance. The box leaves room in front, so rays enter it outside
+        // the scoop and see the overstated distance on their way in.
+        let view = r#"{"format":"raw","width":128,"height":128,"lines":false,"camera":{"framing":"fixed","position":[0,-80,1.5],"target":[0,0,1.5],"up":[0,0,1],"projection":{"kind":"perspective","verticalFieldOfView":24}}}"#;
+        let mut covered = |march: &str| {
+            let shell = source(&format!(
+                r#"{{"wgsl":{},"bounds":{{"min":[-6,-12,-16],"max":[6,4,17]}}{march}}}"#,
+                serde_json::to_string(THIN_SHELL).unwrap()
+            ));
+            let image = render(&mut renderer, &shell, view).expect("shell");
+            image.chunks(4).map(|p| p[3] > 0).collect::<Vec<_>>()
+        };
+        // A tenth of each step clears no wall.
+        let reference = covered(r#","stepScale":0.1,"maxSteps":1024"#);
+        assert!(reference.iter().filter(|hit| **hit).count() > 2000);
+        for march in ["", r#","march":{"relaxation":1.4}"#] {
+            let drawn = covered(march);
+            let holes = reference
+                .iter()
+                .zip(&drawn)
+                .filter(|(reference, drawn)| **reference && !**drawn)
+                .count();
+            assert_eq!(holes, 0, "{march}");
+        }
+    }
+
+    #[test]
+    fn a_cautious_distance_that_loosens_keeps_its_steps() {
+        let mut renderer =
+            pollster::block_on(crate::Renderer::new(wgpu::PowerPreference::HighPerformance))
+                .expect("adapter");
+        // Never more than the true distance, yet eightfold larger one sample
+        // into the box: 194 of the default 256 samples reach the sphere.
+        let cautious = "fn sdf(p: vec3f) -> f32 {
+  let weight = clamp((p.z - 0.999755859375) * 4096.0, 0.0, 1.0);
+  return min(length(p) - 0.25, mix(0.00390625, 0.00048828125, weight));
+}";
+        let view = r#"{"format":"raw","width":65,"height":65,"lines":false,"camera":{"framing":"fixed","position":[0,0,3],"target":[0,0,0],"up":[0,1,0],"projection":{"kind":"perspective","verticalFieldOfView":30}}}"#;
+        let shape = source(&format!(
+            r#"{{"wgsl":{},"bounds":{{"min":[-1,-1,-1],"max":[1,1,1]}}}}"#,
+            serde_json::to_string(cautious).unwrap()
+        ));
+        let image = render(&mut renderer, &shape, view).expect("cautious");
+        assert_eq!(image[(32 * 65 + 32) * 4 + 3], 255);
+    }
+
+    #[test]
     fn unresolved_rays_and_source_gradients_follow_the_march() {
         let mut renderer =
             pollster::block_on(crate::Renderer::new(wgpu::PowerPreference::HighPerformance))
