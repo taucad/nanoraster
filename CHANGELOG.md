@@ -1,3 +1,17 @@
+## 0.13.3 (2026-12-22)
+
+### 🩹 Fixes
+
+- An implicit surface whose function overstates its distance no longer loses ([#169](https://github.com/taucad/nanoraster/pull/169))
+  pixels on thin walls. The march holds a safe radius to the distance the ray
+  travelled since its last sample, and a step from a held radius takes half of
+  it. A scaled ellipsoid used as a scoop returns such distances near its centre.
+  A function that returns its distance draws as before.
+
+### ❤️ Thank You
+
+- Richard Fontein @rifont
+
 ## 0.13.2 (2026-12-18)
 
 ### 🩹 Fixes
