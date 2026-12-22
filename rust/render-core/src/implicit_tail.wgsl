@@ -49,7 +49,7 @@ fn nr_normal(p: vec3<f32>, offset: f32) -> vec3<f32> {
 // Uniform samples an unresolved ray takes over the rest of its interval.
 const nr_SEARCH_SAMPLES: u32 = 24u;
 
-// Share of the safe radius a ray steps once `sdf` overstated its distance.
+// Share of a held safe radius that a step takes.
 const nr_HELD_SHARE: f32 = 0.5;
 
 // Sphere-trace the ray that leaves the box at `exit`, from where it enters.
@@ -63,11 +63,12 @@ const nr_HELD_SHARE: f32 = 0.5;
 // With `relaxation` above 1 a step goes that many safe radii while the safe
 // spheres at its two ends overlap; where they do not, the march returns to
 // the safe step and relaxes no more (Keinert et al. 2014). A safe radius that
-// grew by more than the ray travelled since the last sample is no distance (a
-// scaled ellipsoid near its centre returns one): it is held to that growth, and
-// the ray relaxes no more and steps `nr_HELD_SHARE` of its radius from there
-// on, so it does not step over a thin wall. A ray that runs out
-// of steps has proved only the space behind it empty: by `unresolved` it is
+// grew by more than the ray travelled since the last sample may overstate the
+// distance (a scaled ellipsoid does near its centre) and step over a thin wall:
+// it is held to that growth, the step takes `nr_HELD_SHARE` of it, and the ray
+// relaxes no more. A radius that keeps to the growth steps in full again, so a
+// cautious distance that loosens loses a few steps, not half of each.
+// A ray that runs out of steps has proved only the space behind it empty: by `unresolved` it is
 // background, or it samples the rest of its interval `nr_SEARCH_SAMPLES` times,
 // bisects the first sign change and otherwise takes its closest approach, as
 // surface. `sdf` keeps one call site: march, bisection and search share it.
@@ -128,9 +129,8 @@ fn nr_trace(exit: vec3<f32>) -> nr_Hit {
         var r_prev = 0.0;
         var omega = nr_implicit.relaxation;
         var relaxed = false;
-        // The last safe radius as sampled, and the share of it a step takes.
+        // The last safe radius, held to what the ray's travel allows.
         var r_held = 3.0e37;
-        var share = 1.0;
         // The bracket [low, high] being halved, and the halvings left.
         var refine = 0u;
         var low = 0.0;
@@ -225,6 +225,7 @@ fn nr_trace(exit: vec3<f32>) -> nr_Hit {
             }
             var radius = distance * nr_implicit.step_scale;
             let r_most = r_held + (t - t_prev);
+            var share = 1.0;
             if (radius > r_most * 1.001 + nr_implicit.hit_distance) {
                 radius = r_most;
                 share = nr_HELD_SHARE;

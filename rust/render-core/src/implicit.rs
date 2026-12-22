@@ -1785,6 +1785,26 @@ fn material(p: vec3f) -> Paint {
     }
 
     #[test]
+    fn a_cautious_distance_that_loosens_keeps_its_steps() {
+        let mut renderer =
+            pollster::block_on(crate::Renderer::new(wgpu::PowerPreference::HighPerformance))
+                .expect("adapter");
+        // Never more than the true distance, yet eightfold larger one sample
+        // into the box: 194 of the default 256 samples reach the sphere.
+        let cautious = "fn sdf(p: vec3f) -> f32 {
+  let weight = clamp((p.z - 0.999755859375) * 4096.0, 0.0, 1.0);
+  return min(length(p) - 0.25, mix(0.00390625, 0.00048828125, weight));
+}";
+        let view = r#"{"format":"raw","width":65,"height":65,"lines":false,"camera":{"framing":"fixed","position":[0,0,3],"target":[0,0,0],"up":[0,1,0],"projection":{"kind":"perspective","verticalFieldOfView":30}}}"#;
+        let shape = source(&format!(
+            r#"{{"wgsl":{},"bounds":{{"min":[-1,-1,-1],"max":[1,1,1]}}}}"#,
+            serde_json::to_string(cautious).unwrap()
+        ));
+        let image = render(&mut renderer, &shape, view).expect("cautious");
+        assert_eq!(image[(32 * 65 + 32) * 4 + 3], 255);
+    }
+
+    #[test]
     fn unresolved_rays_and_source_gradients_follow_the_march() {
         let mut renderer =
             pollster::block_on(crate::Renderer::new(wgpu::PowerPreference::HighPerformance))
