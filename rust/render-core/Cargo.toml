@@ -16,7 +16,7 @@ bench = []
 [dependencies]
 bytemuck = "1.25.1"
 futures-channel = "0.3.32"
-glam = "0.33.2"
+glam = "0.34.3"
 gltf = { version = "=1.4.1", default-features = false, features = [
   "extensions",
   "utils",
@@ -65,7 +65,7 @@ name = "bench"
 required-features = ["bench"]
 
 [build-dependencies]
-fontdue = { version = "=0.9.4", default-features = false, features = ["std"] }
+fontdue = { version = "=0.9.5", default-features = false, features = ["std"] }
 
 [[example]]
 name = "profile"
